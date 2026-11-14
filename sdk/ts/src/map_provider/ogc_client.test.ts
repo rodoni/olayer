@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { OgcHttpClient, OgcHttpError, OgcResponseLimitError } from "./ogc_client";
+import { OgcCoverageLimitError, OgcHttpClient, OgcHttpError, OgcResponseLimitError } from "./ogc_client";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -69,6 +69,16 @@ describe("OgcHttpClient", () => {
     const result = await new OgcHttpClient({ maxRetries: 0 }).fetchWcsJson("https://example.test/wcs");
     expect(result.samples).toEqual([1, 2]);
     expect(result.nodata).toBe(-9999);
+  });
+
+  it("caps WCS sample counts before iterating or constructing numeric grids", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ width: 4097, height: 4097, samples: [] }))));
+    await expect(new OgcHttpClient({ maxRetries: 0 }).fetchWcsJson("https://example.test/wcs"))
+      .rejects.toBeInstanceOf(OgcCoverageLimitError);
+
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ width: 4096, height: 4096, samples: [] }))));
+    await expect(new OgcHttpClient({ maxRetries: 0 }).fetchWcsJson("https://example.test/wcs"))
+      .rejects.toThrowError(TypeError);
   });
 
   it("enforces response limits and typed HTTP failures", async () => {

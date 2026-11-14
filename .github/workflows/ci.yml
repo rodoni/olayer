@@ -47,6 +47,11 @@ jobs:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
         run: cargo test -p olayer-native wms_image_renders_into_offscreen_pixels_in_all_modes -- --ignored --nocapture
 
+      - name: Verify wrapped WMS atlas seam UVs
+        env:
+          XDG_RUNTIME_DIR: ${{ runner.temp }}
+        run: cargo test -p olayer-native wrapped_wms_atlas_renders_continuous_pixels_on_both_longitude_sides -- --ignored --nocapture
+
       - name: Verify WFS pixels in all view modes
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
@@ -70,7 +75,7 @@ jobs:
       - name: Verify volumetric depth participation and transparency
         env:
           XDG_RUNTIME_DIR: ${{ runner.temp }}
-        run: cargo test -p olayer-native translucent_volumetric_mesh_tests_depth_without_writing_it -- --ignored --nocapture
+        run: cargo test -p olayer-native volumetric_ -- --ignored --nocapture
 
       - name: Verify generated C header
         run: |

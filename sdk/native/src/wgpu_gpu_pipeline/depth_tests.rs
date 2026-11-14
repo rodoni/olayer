@@ -136,7 +136,12 @@ fn red_near(pixels: &[u8], matrix: &[f32; 16], mode: &str, height: f64) -> bool 
     })
 }
 fn install(controller: &NativeController, bounds: BoundingBox, height: f64) {
-    let data = serde_json::json!({"width":2,"height":2,"samples":[height,height,height,height],"nodata":-9999});
+    let samples = if height == -9999.0 {
+        vec![-9999.0; 4]
+    } else {
+        vec![height - 100.0, height, height, height + 100.0]
+    };
+    let data = serde_json::json!({"width":2,"height":2,"samples":samples,"nodata":-9999});
     install_wcs_terrain(
         &controller.terrain,
         "depth",
@@ -303,8 +308,8 @@ fn terrain_and_imagery_occlude_wfs_in_shared_depth() {
                             &image,
                             &controller,
                             WmsMeshOptions {
+                                subdivisions: 16,
                                 drape_terrain: true,
-                                ..Default::default()
                             },
                         )
                         .unwrap();

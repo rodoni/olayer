@@ -17,7 +17,8 @@ const server = await createServer({ root: fileURLToPath(new URL("../", import.me
     if (url.pathname === "/fixture-scene.json") res.end(scene);
     else if (url.pathname === "/fixture-wcs") {
       const height = Number(url.searchParams.get("height"));
-      res.end(JSON.stringify({ width: 2, height: 2, samples: [height, height, height, height], nodata: -9999 }));
+      const samples = height === -9999 ? Array(4).fill(-9999) : [height - 100, height, height, height + 100];
+      res.end(JSON.stringify({ width: 2, height: 2, samples, nodata: -9999 }));
     } else if (url.pathname === "/fixture-wfs") {
       counts.wfs++; const height = Number(url.searchParams.get("height"));
       res.end(JSON.stringify({ type: "FeatureCollection", features: [{ type: "Feature", geometry: { type: "Point", coordinates: [0, 0, height] }, properties: {} }] }));

@@ -4,6 +4,10 @@ import type { OgcBounds } from "../map_provider/ogc";
 const RADIUS = 6378137;
 const POLAR_RADIUS = 6356752.314245179;
 
+function normalizeLongitudeRadians(lon: number): number {
+  return ((lon + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
+}
+
 export interface WmsMeshContext {
   readonly viewMode: "2D" | "2.5D" | "3D";
   readonly project: (latRad: number, lonRad: number) => ArrayLike<number>;
@@ -32,6 +36,83 @@ export function validateWmsBounds(crs: string, bounds: OgcBounds): void {
 }
 
 type Vertex = [number, number, number, number, number, number];
+
+/** Explicit geographic extent that may cross the antimeridian; all coordinates are degrees. */
+export interface WrappedGeographicExtent {
+  readonly westDegrees: number;
+  readonly southDegrees: number;
+  readonly eastDegrees: number;
+  readonly northDegrees: number;
+}
+
+export interface WmsAntimeridianPatch {
+  readonly bounds: OgcBounds;
+  /** Horizontal subrange of one atlas texture corresponding to this patch. */
+  readonly uRange: readonly [start: number, end: number];
+}
+
+/** Split an explicit WGS84 geographic interval into at most two ordered, non-crossing patches. */
+export function splitWmsAntimeridianExtent(extent: WrappedGeographicExtent): readonly WmsAntimeridianPatch[] {
+  const { westDegrees: west, southDegrees: south, eastDegrees: east, northDegrees: north } = extent;
+  if (![west, south, east, north].every(Number.isFinite)
+    || west < -180 || west > 180 || east < -180 || east > 180
+    || south < -90 || north > 90 || south >= north || west === east) {
+    throw new RangeError("Wrapped WMS extent must be finite, non-degenerate EPSG:4326 degrees");
+  }
+  if (west < east) return [{ bounds: [west, south, east, north], uRange: [0, 1] }];
+
+  const firstSpan = 180 - west;
+  const secondSpan = east + 180;
+  const totalSpan = firstSpan + secondSpan;
+  if (totalSpan <= 0) throw new RangeError("Wrapped WMS extent has zero eastward longitude span");
+  const splitU = firstSpan / totalSpan;
+  const patches: WmsAntimeridianPatch[] = [];
+  if (firstSpan > 0) patches.push({ bounds: [west, south, 180, north], uRange: [0, splitU] });
+  if (secondSpan > 0) patches.push({ bounds: [-180, south, east, north], uRange: [splitU, 1] });
+  return patches;
+}
+
+/** Builds same-resolution geometry patches whose UVs address one unwrapped source-image atlas. */
+export function buildWmsMeshForWrappedExtent(
+  extent: WrappedGeographicExtent,
+  context: WmsMeshContext,
+  subdivisions = 16,
+  atlasURanges?: readonly (readonly [number, number])[],
+): readonly { readonly vertices: Float32Array; readonly bounds: OgcBounds; readonly uRange: readonly [number, number] }[] {
+  const patches = splitWmsAntimeridianExtent(extent);
+  if (atlasURanges !== undefined && (atlasURanges.length !== patches.length
+    || atlasURanges[0]?.[0] !== 0
+    || atlasURanges.at(-1)?.[1] !== 1
+    || atlasURanges.some((range, index) => !range.every(Number.isFinite) || range[0] < 0 || range[1] > 1
+      || range[0] >= range[1] || (index > 0 && atlasURanges[index - 1]?.[1] !== range[0])))) {
+    throw new RangeError("Wrapped WMS atlas U ranges must be ordered, contiguous and cover [0,1]");
+  }
+  const elevationCache = new Map<number, Map<number, number | null>>();
+  const sampleElevation = context.elevation;
+  const sharedContext: WmsMeshContext = sampleElevation === undefined ? context : {
+    ...context,
+    elevation: (lat, lon) => {
+      const normalizedLon = normalizeLongitudeRadians(lon);
+      let row = elevationCache.get(lat);
+      if (row?.has(normalizedLon)) return row.get(normalizedLon) ?? null;
+      const value = sampleElevation(lat, normalizedLon);
+      if (!row) { row = new Map<number, number | null>(); elevationCache.set(lat, row); }
+      row.set(normalizedLon, value);
+      return value;
+    },
+  };
+  return patches.map((patch, index) => {
+    const vertices = buildWmsMesh("EPSG:4326", patch.bounds, sharedContext, subdivisions);
+    const uRange = atlasURanges?.[index] ?? patch.uRange;
+    const [uStart, uEnd] = uRange;
+    for (let offset = 3; offset < vertices.length; offset += 5) {
+      const localU = vertices[offset];
+      if (localU === undefined) throw new RangeError("WMS mesh has a truncated packed vertex");
+      vertices[offset] = uStart + localU * (uEnd - uStart);
+    }
+    return { vertices, bounds: patch.bounds, uRange };
+  });
+}
 
 export function globeEye(context: WmsMeshContext): number[] {
   const eye = [0, 0, RADIUS + 15000000 / context.zoom];

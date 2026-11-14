@@ -5,7 +5,7 @@ use wgpu::util::DeviceExt;
 pub mod wms;
 
 #[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct RasterVertex {
     pub position: [f32; 3],
     pub tex_coords: [f32; 2],

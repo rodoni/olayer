@@ -12,6 +12,35 @@ beforeAll(() => initSync({ module: readFileSync(resolve(__dirname, "../../wasm/p
 afterEach(() => vi.unstubAllGlobals());
 const fixture = readFileSync(resolve(__dirname, "../../../../tests/fixtures/wcs/elevation.json"), "utf8");
 const options = {endpoint:"https://fixture.test/wcs",coverageId:"terrain",crs:"EPSG:4326",bounds:[-2,-1,2,1] as const,width:3,height:3};
+interface InterpretationFixture {
+  readonly bounds: readonly [number, number, number, number];
+  readonly width: number; readonly height: number; readonly samples: readonly number[]; readonly nodata: number;
+  readonly geoidUndulationMeters: number;
+  readonly center: { readonly latitudeRadians: number; readonly longitudeRadians: number };
+  readonly nodataPoint: { readonly latitudeRadians: number; readonly longitudeRadians: number };
+  readonly expectedCenterEllipsoidalMeters: number;
+}
+function record(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null; }
+function finiteNumber(value: unknown): value is number { return typeof value === "number" && Number.isFinite(value); }
+function interpretationFixture(): InterpretationFixture {
+  const value: unknown = JSON.parse(readFileSync(resolve(__dirname, "../../../../tests/fixtures/wcs/terrain-interpretation.json"), "utf8"));
+  if (!record(value) || !Array.isArray(value["bounds"]) || value["bounds"].length !== 4 || !value["bounds"].every(finiteNumber)
+    || !Number.isSafeInteger(value["width"]) || !Number.isSafeInteger(value["height"])
+    || !Array.isArray(value["samples"]) || !value["samples"].every(finiteNumber)
+    || !finiteNumber(value["nodata"]) || !finiteNumber(value["geoidUndulationMeters"])
+    || !record(value["center"]) || !finiteNumber(value["center"]["latitudeRadians"]) || !finiteNumber(value["center"]["longitudeRadians"])
+    || !record(value["nodataPoint"]) || !finiteNumber(value["nodataPoint"]["latitudeRadians"]) || !finiteNumber(value["nodataPoint"]["longitudeRadians"])
+    || !finiteNumber(value["expectedCenterEllipsoidalMeters"])) throw new TypeError("Invalid shared WCS interpretation fixture");
+  const rawBounds = value["bounds"], center = value["center"], nodataPoint = value["nodataPoint"];
+  const bounds: readonly [number, number, number, number] = [rawBounds[0]!, rawBounds[1]!, rawBounds[2]!, rawBounds[3]!];
+  return {
+    bounds, width: value["width"], height: value["height"], samples: value["samples"], nodata: value["nodata"],
+    geoidUndulationMeters: value["geoidUndulationMeters"],
+    center: { latitudeRadians: center["latitudeRadians"], longitudeRadians: center["longitudeRadians"] },
+    nodataPoint: { latitudeRadians: nodataPoint["latitudeRadians"], longitudeRadians: nodataPoint["longitudeRadians"] },
+    expectedCenterEllipsoidalMeters: value["expectedCenterEllipsoidalMeters"],
+  };
+}
 function source(engine: WasmTerrainEngine, interpretation: WcsElevationInterpretation = {}): WcsTerrainSource {
   return new WcsTerrainSource("wcs",engine,new WcsRasterSource(new OgcHttpClient({maxRetries:0}),options),interpretation);
 }
@@ -99,6 +128,35 @@ describe("WCS terrain integration", () => {
       expect(engine.get_elevation_status(0,-Math.PI/180).elevation_meters).toBeCloseTo(3.25, 6);
       expect(engine.get_elevation_status(0,0).elevation_meters).toBeCloseTo(4, 6);
       expect(() => engine.get_elevation_status(0,-1.9*Math.PI/180)).toThrow();
+    } finally { engine.free(); }
+  });
+
+  it("matches the shared Rust/browser cell, unit, datum and nodata fixture", async () => {
+    const testFixture = interpretationFixture();
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({
+      width: testFixture.width,
+      height: testFixture.height,
+      samples: testFixture.samples,
+      nodata: testFixture.nodata,
+    }))));
+    const engine = new WasmTerrainEngine();
+    try {
+      const terrain = source(engine, {
+        registration: "cell-center",
+        unit: "international-foot",
+        verticalReference: "orthometric",
+        geoid: { geoidUndulationMeters: () => testFixture.geoidUndulationMeters },
+      });
+      await terrain.load();
+      expect(engine.get_elevation_status(testFixture.center.latitudeRadians, testFixture.center.longitudeRadians).elevation_meters)
+        .toBeCloseTo(testFixture.expectedCenterEllipsoidalMeters, 8);
+      let nodata: number | null = null;
+      try {
+        nodata = engine.get_elevation_status(testFixture.nodataPoint.latitudeRadians, testFixture.nodataPoint.longitudeRadians).elevation_meters;
+      } catch (error: unknown) {
+        expect(error instanceof Error && error.message).toContain("OL-CORE-TRN-0003");
+      }
+      expect(nodata).toBeNull();
     } finally { engine.free(); }
   });
 });

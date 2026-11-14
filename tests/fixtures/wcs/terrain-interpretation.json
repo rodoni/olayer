@@ -1,0 +1,15 @@
+{
+  "epsg": 4326,
+  "bounds": [-2, -1, 2, 1],
+  "width": 3,
+  "height": 3,
+  "samples": [0, 1, 2, 3, 100, -9999, 6, 7, 8],
+  "nodata": -9999,
+  "registration": "cell-center",
+  "unit": "international-foot",
+  "verticalReference": "orthometric",
+  "geoidUndulationMeters": 30,
+  "center": { "latitudeRadians": 0, "longitudeRadians": 0 },
+  "nodataPoint": { "latitudeRadians": 0, "longitudeRadians": 1.3333333333333333 },
+  "expectedCenterEllipsoidalMeters": 60.48
+}

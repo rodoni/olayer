@@ -534,4 +534,146 @@ mod tests {
             );
         });
     }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter; run explicitly with --ignored"]
+    fn volumetric_pass_respects_opaque_depth_and_preserves_alpha_order() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .expect("headless adapter");
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default(), None)
+                .await
+                .unwrap();
+            let pipeline = WgpuVolumetricPipeline::with_depth(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                Some(wgpu::TextureFormat::Depth32Float),
+            );
+            let mut uniforms = [0.0_f32; 32];
+            for index in [0, 5, 10, 15] {
+                uniforms[index] = 1.0;
+            }
+            uniforms[16..20].copy_from_slice(&[1.0, 0.0, 0.0, 0.5]);
+            uniforms[20..24].copy_from_slice(&[1.0, 0.0, 0.0, 0.5]);
+            queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::cast_slice(&uniforms));
+            let vertex = |x, y, z| GpuVolumetricVertex {
+                position: [x, y, z],
+                normal: [0.0, 0.0, 1.0],
+                height_ratio: 0.0,
+                is_edge: 0.0,
+            };
+            let vertices = [
+                vertex(-1.0, -1.0, -0.2),
+                vertex(3.0, -1.0, -0.2),
+                vertex(-1.0, 3.0, -0.2),
+                vertex(-1.0, -1.0, 0.0),
+                vertex(3.0, -1.0, 0.0),
+                vertex(-1.0, 3.0, 0.0),
+            ];
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("two ordered translucent volume fragments"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let size = wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            };
+            let color = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("volumetric blend result"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("opaque occluder depth"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let color_view = color.create_view(&Default::default());
+            let depth_view = depth.create_view(&Default::default());
+            let draw_with_depth = |clear_depth: f32, device: &wgpu::Device, queue: &wgpu::Queue| {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("volumetric ordered-alpha depth test"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &color_view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(clear_depth),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    pass.set_pipeline(&pipeline.airspace_pipeline);
+                    pass.set_bind_group(0, &pipeline.bind_group, &[]);
+                    pass.set_vertex_buffer(0, vertex_buffer.slice(..));
+                    pass.draw(0..6, 0..1);
+                }
+                let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("volumetric depth/alpha readback"),
+                    size: 256 * 4,
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    color.as_image_copy(),
+                    wgpu::ImageCopyBuffer {
+                        buffer: &readback,
+                        layout: wgpu::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: Some(4),
+                        },
+                    },
+                    size,
+                );
+                queue.submit(Some(encoder.finish()));
+                let (send, receive) = std::sync::mpsc::channel();
+                readback
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        let _ = send.send(result);
+                    });
+                device.poll(wgpu::Maintain::Wait);
+                receive.recv().unwrap().unwrap();
+                let pixels = readback.slice(..).get_mapped_range();
+                pixels[256 + 4]
+            };
+            assert_eq!(
+                draw_with_depth(0.0, &device, &queue),
+                0,
+                "opaque nearer depth must occlude volumes"
+            );
+            assert!(
+                draw_with_depth(0.6, &device, &queue) > 170,
+                "both translucent fragments must blend without depth writes"
+            );
+        });
+    }
 }

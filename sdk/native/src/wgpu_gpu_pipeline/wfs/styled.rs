@@ -513,7 +513,11 @@ mod tests {
                 .request_device(&wgpu::DeviceDescriptor::default(), None)
                 .await
                 .unwrap();
-            let pipeline = WgpuWfsPipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm, None);
+            let pipeline = WgpuWfsPipeline::new(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                Some(wgpu::TextureFormat::Depth32Float),
+            );
             let mut prepared = PreparedWfsFeatures::new(
                 collection(),
                 WfsMeshOptions {
@@ -583,6 +587,21 @@ mod tests {
                     view_formats: &[],
                 });
                 let view = target.create_view(&Default::default());
+                let depth = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("styled WFS depth"),
+                    size: wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Depth32Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let depth_view = depth.create_view(&Default::default());
                 let readback = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("styled WFS readback"),
                     size: 64 * 256,
@@ -601,7 +620,14 @@ mod tests {
                                 store: wgpu::StoreOp::Store,
                             },
                         })],
-                        depth_stencil_attachment: None,
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });

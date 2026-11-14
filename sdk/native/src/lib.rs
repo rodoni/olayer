@@ -8,13 +8,14 @@ pub mod wgpu_gpu_pipeline;
 pub mod wgpu_volumetric_pipeline;
 
 pub use map_provider::decoders::{
-    decode_wcs_json_coverage, decode_wcs_raster_coverage, decode_wfs_feature_collection,
-    decode_wms_image,
+    decode_wcs_json_coverage, decode_wcs_raster_coverage, decode_wcs_scalar_tiff_coverage,
+    decode_wcs_tiff_band_coverage, decode_wfs_feature_collection, decode_wms_image,
 };
 pub use map_provider::ogc::{NativeOgcClient, OgcTransport, UreqTransport};
 pub use map_provider::sources::{
     WcsCoverageSource, WcsCoverageSourceConfig, WfsFeatureSource, WmsMapSource,
 };
+pub use map_provider::sources::{WmsAtlasImage, WmsWrappedMapSource, WmsWrappedMapSourceConfig};
 pub use map_provider::{GeoserverWmtsSource, MapDataSource, NativeMapDataStack, TerrainDataSource};
 pub use native_controller::NativeController;
 pub use native_layer_manager::{Layer, NativeLayerManager};
@@ -24,7 +25,11 @@ pub use tools::{
     TurnDirection, METERS_PER_NAUTICAL_MILE, STANDARD_RATE_ONE_TURN_DPS,
 };
 pub use wgpu_cpu_vertex_pipeline::{project_lla_to_screen, rasterize_svg, WgpuCpuVertexPipeline};
-pub use wgpu_gpu_pipeline::wms::{build_wms_mesh, WgpuWmsImage, WmsMeshOptions, WmsRenderError};
+pub use wgpu_gpu_pipeline::wms::{
+    build_wms_mesh, build_wms_mesh_for_wrapped_extent, split_wms_antimeridian_extent, WgpuWmsImage,
+    WmsAntimeridianMeshPatch, WmsAntimeridianPatch, WmsMeshOptions, WmsRenderError,
+    WrappedWmsExtentDegrees,
+};
 pub use wgpu_gpu_pipeline::{
     RasterTileUpload, TerrainLodError, TerrainLodOptions, TerrainLodReport, WgpuGpuPipeline,
 };

@@ -25,7 +25,7 @@ async function run(): Promise<string[]> {
   }), { color: [1, 0, 0, 1], pointRadius: scene.pointRadius }));
   const imagery = [0, 255].map(alpha => new WmsLayer(`image-${alpha}`, new WmsMapSource(client, {
     endpoint: `/fixture-wms?alpha=${alpha}`, layers: "blue", crs: "EPSG:4326", bounds: scene.bounds, width: 1, height: 1,
-  }), { drapeTerrain: true }));
+  }), { drapeTerrain: true, subdivisions: 8 }));
   const gl = controller.gl;
   const results: string[] = [];
   try {

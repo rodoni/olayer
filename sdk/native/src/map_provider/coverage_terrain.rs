@@ -491,4 +491,70 @@ mod tests {
             Some(25.0)
         );
     }
+
+    #[test]
+    fn shared_browser_native_wcs_interpretation_fixture_matches() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/wcs/terrain-interpretation.json"
+        ))
+        .unwrap();
+        assert_eq!(fixture["epsg"].as_u64(), Some(4326));
+        assert_eq!(fixture["registration"].as_str(), Some("cell-center"));
+        assert_eq!(fixture["unit"].as_str(), Some("international-foot"));
+        assert_eq!(fixture["verticalReference"].as_str(), Some("orthometric"));
+        let bounds = fixture["bounds"].as_array().unwrap();
+        let samples = fixture["samples"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|sample| sample.as_f64().unwrap())
+            .collect::<Vec<_>>();
+        let coverage = Coverage {
+            bounds: BoundingBox::new(
+                bounds[0].as_f64().unwrap(),
+                bounds[1].as_f64().unwrap(),
+                bounds[2].as_f64().unwrap(),
+                bounds[3].as_f64().unwrap(),
+                CoordinateReferenceSystem::epsg(4326).unwrap(),
+            )
+            .unwrap(),
+            width: u32::try_from(fixture["width"].as_u64().unwrap()).unwrap(),
+            height: u32::try_from(fixture["height"].as_u64().unwrap()).unwrap(),
+            sample_type: CoverageSampleType::Int16,
+            nodata: fixture["nodata"].as_f64(),
+            samples: samples.into_boxed_slice(),
+        };
+        let engine = TerrainEngine::new();
+        install_wcs_terrain_with_interpretation(
+            &engine,
+            "shared-fixture",
+            coverage,
+            CoverageTerrainInterpretation {
+                registration: CoverageGridRegistration::CellCenters,
+                unit: ElevationUnit::InternationalFeet,
+                vertical_reference: VerticalReference::Orthometric,
+            },
+            Some(&ConstantGeoid(fixture["geoidUndulationMeters"].as_f64())),
+        )
+        .unwrap();
+        let center = engine
+            .get_elevation_status(
+                fixture["center"]["latitudeRadians"].as_f64().unwrap(),
+                fixture["center"]["longitudeRadians"].as_f64().unwrap(),
+            )
+            .unwrap()
+            .elevation_meters
+            .unwrap();
+        assert!(
+            (center - fixture["expectedCenterEllipsoidalMeters"].as_f64().unwrap()).abs() < 1.0e-8
+        );
+        let nodata = engine.get_elevation_status(
+            fixture["nodataPoint"]["latitudeRadians"].as_f64().unwrap(),
+            fixture["nodataPoint"]["longitudeRadians"].as_f64().unwrap(),
+        );
+        assert!(matches!(
+            nodata,
+            Err(olayer_core::terrain::TerrainError::TileNotLoaded(_, _))
+        ));
+    }
 }

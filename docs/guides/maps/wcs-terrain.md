@@ -10,7 +10,7 @@ This increment supports the existing JSON scalar grid response: `{"width":3,"hei
 - Rows run north to south, columns west to east. Samples are **nodes**, with the outer nodes on the bounds. A one-node axis is constant across the extent. Cell-centred rasters require an explicit registration conversion first.
 - Heights must be metres **above the ellipsoid**. Select an elevation coverage and convert other vertical datums/units before installation. Scientific values are not automatically interpreted as heights.
 - Interpolation occurs in the grid's source CRS. Only samples with nonzero interpolation weights contribute. A contributing nodata sentinel produces unknown elevation, including at an overlapping older terrain source. Use `get_elevation_status` to preserve this state; the legacy scalar elevation getters retain their existing zero fallback.
-- Grids are validated for finite values, ordered bounds, dimensions and sample count, with a limit of 16,777,216 nodes per grid. NaN nodata sentinels are unsupported; use a finite sentinel.
+- Grids are validated for finite values, ordered bounds, dimensions and sample count, with a limit of 16,777,216 nodes per grid in browser and native JSON paths (plus the 64 MiB response/decode-byte limit). NaN nodata sentinels are unsupported; use a finite sentinel.
 - Each source owns a string identifier. Installation replaces that identifier atomically after validation. Latest installations take precedence over older grids and DTED/RGB/GeoTIFF sources. The engine bounds the number of grids using its configured cache capacity (default 64); oldest installations are evicted first.
 - Unloading removes only the named grid. Clearing all terrain removes grids too. Unknown values leave holes in draped WMS geometry.
 
@@ -46,7 +46,16 @@ controller.terrain.unload_elevation_grid("elevation");
 
 `fetch_json` now requests JSON instead of TIFF. JSON nodata metadata is preserved; conflicting configured/response sentinels, mismatched request/bounds CRS and mismatched dimensions are rejected. Failed installation leaves the existing grid intact.
 
-The native image-backed coverage decoder preserves exact single-band UInt8/UInt16 samples only. It rejects signed/floating-point requests, RGB/alpha-bearing multiband images and sample-width conversions rather than silently converting luminance into scientific values. PNG/TIFF container recognition is not a claim of arbitrary GeoTIFF band, datum or sample-format support. Use the explicit JSON scalar-grid adapter for signed/floating-point values until a sample-preserving scientific codec is available.
+Scientific WCS wire support is deliberately narrow and explicit:
+
+| Adapter | Accepted payload | Registration/semantics | Limits and rejections |
+|---|---|---|---|
+| Browser JSON scalar grid | One JSON numeric sample per node; UInt8, UInt16, Int16, Float32 or Float64 interpretation | Caller-selected node/cell-center registration, units and vertical reference | 64 MiB body and 16,777,216 samples; non-finite/out-of-declared-range values rejected |
+| Native JSON scalar grid | Same one-sample JSON shape and sample types | Same explicit registration/unit/datum conversion boundary | 64 MiB body and 16,777,216 samples; converted output remains finite |
+| Native TIFF scalar grid | First IFD, top-left Gray/GrayA/RGB/RGBA, UInt8/UInt16/Int16/Float32/Float64 sample format | Single-channel decoder uses one band; `fetch_tiff_band(index)` selects a channel explicitly. Request bounds/nodata supplied by caller; TIFF geospatial metadata is not inferred | 64 MiB input, 8,192 pixels/side and 8,388,608 samples; CMYK/palette, rotated/reflected orientation and unsupported sample formats rejected |
+| Native PNG/JPEG image-to-coverage adapter | Exact single-band UInt8 or UInt16 luminance only | No automatic band selection or unit/datum interpretation | 8,192 pixels/side and 64 MiB decoder allocation; RGB/RGBA-to-luminance, signed, float and width conversion rejected |
+
+TIFF decoding is a bounded scalar subset, not general GeoTIFF support: `fetch_tiff_band` selects a zero-based channel, but TIFF georeferencing/registration, vertical datum and nodata metadata are not inferred. The browser `ImageBitmap` WCS path is for visual imagery and is not a numeric/scientific sample decoder. Use the JSON scalar-grid adapter for browser elevation until an explicit sample-preserving numeric browser codec is implemented.
 
 `WcsTerrainSource` accepts an optional explicit interpretation: `registration: "node" | "cell-center"`, `unit: "metre" | "international-foot" | "us-survey-foot"`, and `verticalReference: "ellipsoidal" | "orthometric"`. The default remains north-up node samples, metres and ellipsoidal height. Cell-center registration shifts multi-sample grid bounds inward by half a cell; one-sample axes remain constant over the declared extent. Orthometric values require an injected synchronous geoid provider returning undulation `N` in metres; conversion is `h = H + N`. Missing/nonfinite correction or conversion failure rejects the load before replacing the installed grid. Nodata sentinels remain unscaled and unknown.
 
@@ -56,7 +65,7 @@ The generated C header exposes `olayer_terrain_engine_load_elevation_grid` and `
 
 ## Verification and remaining work
 
-`tests/fixtures/wcs/elevation.json` supplies a shared local coverage. Rust and real-WASM tests exercise decoding, request format, terrain installation, all display dimensions, nodata, replacement and cleanup. Core tests cover orientation, weighted interpolation, Mercator coordinates and cache limits. C-FFI tests check installation, nodata and removal. Browser and native WMS pixel tests now use WCS elevation for terrain draping:
+`tests/fixtures/wcs/elevation.json` supplies a shared local coverage. `tests/fixtures/wcs/terrain-interpretation.json` is consumed by native and real-WASM tests to compare cell-center registration, feet conversion, geoid undulation and nodata. Other tests exercise decoding, request format, terrain installation, all display dimensions, replacement and cleanup. Core tests cover orientation, weighted interpolation, Mercator coordinates and cache limits. C-FFI tests check installation, nodata and removal. Browser and native WMS pixel tests now use WCS elevation for terrain draping:
 
 ```sh
 cargo test --workspace --exclude olayer-desktop-demo

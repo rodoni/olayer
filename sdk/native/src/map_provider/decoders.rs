@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::convert::TryFrom;
 use std::io::Cursor;
 use std::num::NonZeroU32;
+use tiff::decoder::{Decoder as TiffDecoder, DecodingResult, Limits as TiffLimits};
+use tiff::tags::Tag as TiffTag;
 
 const MAX_OGC_IMAGE_WIDTH: u32 = 8_192;
 const MAX_OGC_IMAGE_HEIGHT: u32 = 8_192;
@@ -156,6 +158,15 @@ pub fn decode_wcs_raster_coverage(
     sample_type: CoverageSampleType,
     nodata: Option<f64>,
 ) -> Result<Coverage, NativeMapDataError> {
+    if image::guess_format(bytes).ok() == Some(image::ImageFormat::Tiff) {
+        let coverage = decode_wcs_scalar_tiff_coverage(bytes, bounds, nodata)?;
+        if coverage.sample_type != sample_type {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS TIFF sample type differs from the requested decoder type".into(),
+            ));
+        }
+        return Ok(coverage);
+    }
     let reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
@@ -197,6 +208,199 @@ pub fn decode_wcs_raster_coverage(
     }
     .validate()
     .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))
+}
+
+/// Decodes a bounded first-IFD, top-left, single-channel TIFF scalar grid without
+/// converting signed or floating-point samples through image luminance.
+/// GeoTIFF spatial metadata/band selection are intentionally not inferred; request
+/// bounds and nodata are supplied by the caller.
+pub fn decode_wcs_scalar_tiff_coverage(
+    bytes: &[u8],
+    bounds: BoundingBox,
+    nodata: Option<f64>,
+) -> Result<Coverage, NativeMapDataError> {
+    decode_wcs_tiff_selected_band(bytes, bounds, nodata, None)
+}
+
+/// Decodes one explicitly selected channel from a bounded scalar-compatible TIFF.
+/// Band indexes are zero-based; no channel is inferred as elevation.
+pub fn decode_wcs_tiff_band_coverage(
+    bytes: &[u8],
+    bounds: BoundingBox,
+    nodata: Option<f64>,
+    band_index: u16,
+) -> Result<Coverage, NativeMapDataError> {
+    decode_wcs_tiff_selected_band(bytes, bounds, nodata, Some(band_index))
+}
+
+fn decode_wcs_tiff_selected_band(
+    bytes: &[u8],
+    bounds: BoundingBox,
+    nodata: Option<f64>,
+    band_index: Option<u16>,
+) -> Result<Coverage, NativeMapDataError> {
+    const MAX_TIFF_BYTES: usize = 64 * 1024 * 1024;
+    const MAX_TIFF_SIDE: u32 = 8_192;
+    const MAX_TIFF_SAMPLES: u64 = 8_388_608;
+    if bytes.len() > MAX_TIFF_BYTES {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF exceeds the 64 MiB input budget".into(),
+        ));
+    }
+    if nodata.is_some_and(|value| !value.is_finite()) {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF nodata must be finite".into(),
+        ));
+    }
+    let cursor = Cursor::new(bytes);
+    let mut decoder = TiffDecoder::new(cursor)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    let mut limits = TiffLimits::default();
+    limits.decoding_buffer_size = MAX_TIFF_BYTES;
+    limits.intermediate_buffer_size = 16 * 1024 * 1024;
+    limits.ifd_value_size = 1024 * 1024;
+    decoder = decoder.with_limits(limits);
+
+    match decoder.get_tag_unsigned::<u16>(TiffTag::Orientation) {
+        Ok(1)
+        | Err(tiff::TiffError::FormatError(tiff::TiffFormatError::RequiredTagNotFound(
+            TiffTag::Orientation,
+        ))) => {}
+        Ok(_) => {
+            return Err(NativeMapDataError::OgcDecode(
+                "rotated/reflected WCS TIFF orientation is unsupported".into(),
+            ))
+        }
+        Err(error) => return Err(NativeMapDataError::OgcDecode(error.to_string())),
+    }
+    let (width, height) = decoder
+        .dimensions()
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    if width == 0
+        || height == 0
+        || width > MAX_TIFF_SIDE
+        || height > MAX_TIFF_SIDE
+        || u64::from(width)
+            .checked_mul(u64::from(height))
+            .is_none_or(|count| count > MAX_TIFF_SAMPLES)
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF dimensions exceed supported sample limits".into(),
+        ));
+    }
+    let channels = match decoder.colortype() {
+        Ok(tiff::ColorType::Gray(8 | 16 | 32 | 64)) => 1_usize,
+        Ok(tiff::ColorType::GrayA(8 | 16 | 32 | 64)) => 2,
+        Ok(tiff::ColorType::RGB(8 | 16 | 32 | 64)) => 3,
+        Ok(tiff::ColorType::RGBA(8 | 16 | 32 | 64)) => 4,
+        _ => {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS TIFF sample width or channel layout is unsupported".into(),
+            ))
+        }
+    };
+    if channels > 1 && band_index.is_none() {
+        return Err(NativeMapDataError::OgcDecode(
+            "multichannel WCS TIFF requires an explicit zero-based band index".into(),
+        ));
+    }
+    let selected_band = usize::from(band_index.unwrap_or(0));
+    if selected_band >= channels {
+        return Err(NativeMapDataError::OgcDecode(
+            "selected WCS TIFF band is outside the channel count".into(),
+        ));
+    }
+    let pixel_count = usize::try_from(u64::from(width) * u64::from(height)).map_err(|_| {
+        NativeMapDataError::OgcDecode("WCS TIFF sample count exceeds addressable memory".into())
+    })?;
+    let decoded_count = pixel_count.checked_mul(channels).ok_or_else(|| {
+        NativeMapDataError::OgcDecode("WCS TIFF channel sample count overflows".into())
+    })?;
+    let decoded = decoder
+        .read_image()
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    let (sample_type, samples) = match decoded {
+        DecodingResult::U8(values) => (
+            CoverageSampleType::UInt8,
+            select_tiff_band(values, decoded_count, pixel_count, channels, selected_band)?,
+        ),
+        DecodingResult::U16(values) => (
+            CoverageSampleType::UInt16,
+            select_tiff_band(values, decoded_count, pixel_count, channels, selected_band)?,
+        ),
+        DecodingResult::I16(values) => (
+            CoverageSampleType::Int16,
+            select_tiff_band(values, decoded_count, pixel_count, channels, selected_band)?,
+        ),
+        DecodingResult::F32(values) => (
+            CoverageSampleType::Float32,
+            select_tiff_band(values, decoded_count, pixel_count, channels, selected_band)?,
+        ),
+        DecodingResult::F64(values) => (
+            CoverageSampleType::Float64,
+            select_tiff_band(values, decoded_count, pixel_count, channels, selected_band)?,
+        ),
+        _ => {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS TIFF sample width/format is unsupported".into(),
+            ))
+        }
+    };
+    if usize::try_from(
+        width.checked_mul(height).ok_or_else(|| {
+            NativeMapDataError::OgcDecode("WCS TIFF sample count overflows".into())
+        })?,
+    )
+    .ok()
+        != Some(samples.len())
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF decoded sample count does not match dimensions".into(),
+        ));
+    }
+    if samples.iter().any(|sample| !sample.is_finite()) {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF contains non-finite values; use an explicit finite nodata sentinel".into(),
+        ));
+    }
+    Coverage {
+        bounds,
+        width,
+        height,
+        sample_type,
+        nodata,
+        samples: samples.into_boxed_slice(),
+    }
+    .validate()
+    .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))
+}
+
+fn select_tiff_band<T: Copy + Into<f64>>(
+    source: Vec<T>,
+    expected_values: usize,
+    pixel_count: usize,
+    channels: usize,
+    selected_band: usize,
+) -> Result<Vec<f64>, NativeMapDataError> {
+    if source.len() != expected_values {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS TIFF interleaved sample count is invalid".into(),
+        ));
+    }
+    let mut selected = Vec::new();
+    selected.try_reserve_exact(pixel_count).map_err(|error| {
+        NativeMapDataError::OgcDecode(format!("cannot reserve WCS TIFF band: {error}"))
+    })?;
+    for pixel in source.chunks_exact(channels) {
+        let sample = pixel[selected_band].into();
+        if !sample.is_finite() {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS TIFF contains non-finite samples".into(),
+            ));
+        }
+        selected.push(sample);
+    }
+    Ok(selected)
 }
 
 /// Decodes a JSON scientific-grid payload: `{ "width", "height", "samples" }`.
@@ -299,6 +503,7 @@ pub fn decode_wcs_json_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tiff::encoder::{colortype, TiffEncoder};
 
     #[test]
     fn decodes_wms_png_into_map_image() {
@@ -457,5 +662,106 @@ mod tests {
         )
         .unwrap();
         assert_eq!(valid.samples.as_ref(), &[-32_768.0, 32_767.0]);
+    }
+
+    #[test]
+    fn scalar_tiff_decoder_preserves_signed_and_float_samples() {
+        let bounds = BoundingBox::new(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            CoordinateReferenceSystem::epsg(4326).unwrap(),
+        )
+        .unwrap();
+        let mut signed_bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut signed_bytes).unwrap();
+            encoder
+                .write_image::<colortype::GrayI16>(2, 1, &[-1234, 5678])
+                .unwrap();
+        }
+        let signed = decode_wcs_scalar_tiff_coverage(signed_bytes.get_ref(), bounds, None).unwrap();
+        assert_eq!(signed.sample_type, CoverageSampleType::Int16);
+        assert_eq!(signed.samples.as_ref(), &[-1234.0, 5678.0]);
+        let requested_tiff = decode_wcs_raster_coverage(
+            signed_bytes.get_ref(),
+            bounds,
+            CoverageSampleType::Int16,
+            None,
+        )
+        .unwrap();
+        assert_eq!(requested_tiff.samples.as_ref(), &[-1234.0, 5678.0]);
+        assert!(decode_wcs_raster_coverage(
+            signed_bytes.get_ref(),
+            bounds,
+            CoverageSampleType::UInt16,
+            None,
+        )
+        .is_err());
+
+        let mut float_bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut float_bytes).unwrap();
+            encoder
+                .write_image::<colortype::Gray32Float>(2, 1, &[-12.5, 42.25])
+                .unwrap();
+        }
+        let floats = decode_wcs_scalar_tiff_coverage(float_bytes.get_ref(), bounds, None).unwrap();
+        assert_eq!(floats.sample_type, CoverageSampleType::Float32);
+        assert_eq!(floats.samples.as_ref(), &[-12.5, 42.25]);
+    }
+
+    #[test]
+    fn scalar_tiff_decoder_rejects_multiband_samples() {
+        let bounds = BoundingBox::new(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            CoordinateReferenceSystem::epsg(4326).unwrap(),
+        )
+        .unwrap();
+        let mut rgb_bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut rgb_bytes).unwrap();
+            encoder
+                .write_image::<colortype::RGB8>(1, 1, &[1_u8, 2, 3])
+                .unwrap();
+        }
+        assert!(matches!(
+            decode_wcs_scalar_tiff_coverage(rgb_bytes.get_ref(), bounds, None),
+            Err(NativeMapDataError::OgcDecode(_))
+        ));
+        let selected = decode_wcs_tiff_band_coverage(rgb_bytes.get_ref(), bounds, None, 1).unwrap();
+        assert_eq!(selected.sample_type, CoverageSampleType::UInt8);
+        assert_eq!(selected.samples.as_ref(), &[2.0]);
+        assert!(decode_wcs_tiff_band_coverage(rgb_bytes.get_ref(), bounds, None, 3).is_err());
+    }
+
+    #[test]
+    fn scalar_tiff_decoder_rejects_non_top_left_orientation() {
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut image = encoder.new_image::<colortype::Gray8>(1, 1).unwrap();
+            image
+                .encoder()
+                .write_tag(tiff::tags::Tag::Orientation, 6_u16)
+                .unwrap();
+            image.write_data(&[1_u8]).unwrap();
+        }
+        let bounds = BoundingBox::new(
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            CoordinateReferenceSystem::epsg(4326).unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            decode_wcs_scalar_tiff_coverage(bytes.get_ref(), bounds, None),
+            Err(NativeMapDataError::OgcDecode(_))
+        ));
     }
 }

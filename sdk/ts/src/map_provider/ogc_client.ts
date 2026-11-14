@@ -38,6 +38,13 @@ export class OgcResponseLimitError extends Error {
   }
 }
 
+export class OgcCoverageLimitError extends Error {
+  public constructor(readonly maxSamples: number) {
+    super(`WCS coverage exceeds the ${maxSamples}-sample grid limit`);
+    this.name = "OgcCoverageLimitError";
+  }
+}
+
 export class OgcTimeoutError extends Error {
   public constructor(readonly timeoutMs: number) {
     super(`OGC request timed out after ${timeoutMs}ms`);
@@ -54,6 +61,8 @@ export class OgcImageDecodeError extends Error {
 
 const DEFAULT_MAX_RETRIES = 2;
 const DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024 * 1024;
+const MAX_WCS_GRID_SAMPLES = 16_777_216;
+const MAX_WCS_GRID_DIMENSION = 0xffff_ffff;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -63,8 +72,8 @@ function isFiniteNumber(value: unknown): value is number {
   return typeof value === "number" && Number.isFinite(value);
 }
 
-function isPositiveInteger(value: unknown): value is number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0;
+function isPositiveU32(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= MAX_WCS_GRID_DIMENSION;
 }
 
 function decodeWfsFeatureCollection(value: unknown): WfsFeatureCollection {
@@ -105,10 +114,14 @@ function decodeWcsJsonCoverage(value: unknown): WcsJsonCoverage {
   const rawWidth = value["width"];
   const rawHeight = value["height"];
   const rawSamples = value["samples"];
-  if (!isPositiveInteger(rawWidth) || !isPositiveInteger(rawHeight) || !Array.isArray(rawSamples)) {
+  if (!isPositiveU32(rawWidth) || !isPositiveU32(rawHeight) || !Array.isArray(rawSamples)) {
     throw new TypeError("WCS coverage dimensions or samples are invalid");
   }
-  if (rawSamples.length !== rawWidth * rawHeight || !rawSamples.every(isFiniteNumber)) {
+  if (rawWidth > Math.floor(MAX_WCS_GRID_SAMPLES / rawHeight)) {
+    throw new OgcCoverageLimitError(MAX_WCS_GRID_SAMPLES);
+  }
+  const expectedSamples = rawWidth * rawHeight;
+  if (rawSamples.length !== expectedSamples || !rawSamples.every(isFiniteNumber)) {
     throw new TypeError("WCS sample count or values are invalid");
   }
   const nodata = value["nodata"];

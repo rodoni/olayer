@@ -14,7 +14,7 @@ pub mod wfs;
 pub mod wms;
 pub mod wmts;
 
-pub use bounds::BoundingBox;
+pub use bounds::{AntimeridianBoundsPatch, BoundingBox, WrappedGeographicExtentDegrees};
 pub use capabilities::{Capabilities, CapabilitiesRequest, ServiceType};
 pub use crs::{CoordinateReferenceSystem, CrsAuthority};
 pub use dimensions::DisplayDimension;

@@ -1,7 +1,8 @@
 import { drawWithLayerDepth } from "./depth_state";
 import { Layer } from "./layer";
 import type { LayerRenderContext } from "./layer";
-import { buildWmsMesh, validateWmsBounds } from "./wms_mesh";
+import { buildWmsMesh, buildWmsMeshForWrappedExtent, splitWmsAntimeridianExtent, validateWmsBounds } from "./wms_mesh";
+import type { WmsMeshContext } from "./wms_mesh";
 import type { WmsMapImage, WmsMapSource } from "../map_provider/ogc_sources";
 import { uploadOgcBitmapTexture } from "../map_provider/webgl";
 import { throwIfAborted } from "../map_provider/tile_cache";
@@ -43,7 +44,12 @@ export class WmsLayer extends Layer {
     try {
       throwIfAborted(signal);
       if (generation !== this.generation) return;
-      validateWmsBounds(image.crs, image.bounds);
+      if (image.wrappedExtent !== undefined) {
+        if (image.crs !== "EPSG:4326") throw new RangeError("Wrapped WMS layers require EPSG:4326");
+        splitWmsAntimeridianExtent(image.wrappedExtent);
+      } else {
+        validateWmsBounds(image.crs, image.bounds);
+      }
       const maxTextureSize: unknown = gl.getParameter(gl.MAX_TEXTURE_SIZE);
       if (typeof maxTextureSize !== "number" || image.bitmap.width > maxTextureSize || image.bitmap.height > maxTextureSize) {
         throw new RangeError("WMS image exceeds GPU texture limits");
@@ -55,7 +61,9 @@ export class WmsLayer extends Layer {
       if (this.texture) gl.deleteTexture(this.texture);
       this.texture = texture;
       texture = null;
-      this.image = { crs: image.crs, bounds: image.bounds };
+      this.image = image.wrappedExtent !== undefined
+        ? { crs: image.crs, wrappedExtent: image.wrappedExtent, patchURanges: image.patchURanges }
+        : { crs: image.crs, bounds: image.bounds };
     } finally {
       if (texture) gl.deleteTexture(texture);
       image.bitmap.close();
@@ -128,7 +136,7 @@ export class WmsLayer extends Layer {
     const camera = controller.getCameraState();
     let vertices: Float32Array;
     try {
-      vertices = buildWmsMesh(this.image.crs, this.image.bounds, {
+      const meshContext: WmsMeshContext = {
         viewMode: controller.getViewMode(),
         centerLat: camera.center_lat, centerLon: camera.center_lon, zoom: camera.zoom,
         rotation: camera.rotation, pitch: camera.pitch, roll: camera.roll,
@@ -141,7 +149,17 @@ export class WmsLayer extends Layer {
             return typeof height === "number" && Number.isFinite(height) ? height : null;
           } catch { return null; }
         } } : {}),
-      }, this.subdivisions);
+      };
+      if (this.image.wrappedExtent !== undefined) {
+        const patches = buildWmsMeshForWrappedExtent(this.image.wrappedExtent, meshContext, this.subdivisions, this.image.patchURanges);
+        const totalLength = patches.reduce((length, patch) => length + patch.vertices.length, 0);
+        vertices = new Float32Array(totalLength);
+        let offset = 0;
+        for (const patch of patches) { vertices.set(patch.vertices, offset); offset += patch.vertices.length; }
+      } else {
+        if (this.image.bounds === undefined) throw new Error("Loaded WMS layer has no ordered bounds");
+        vertices = buildWmsMesh(this.image.crs, this.image.bounds, meshContext, this.subdivisions);
+      }
     } finally { camera.free(); }
     if (vertices.length === 0) return;
     this.initialize(gl);

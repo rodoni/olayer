@@ -8,6 +8,8 @@ WMS imagery, WFS geometry and sampled terrain can share one depth buffer in the 
 
 The controller clears depth to 1 with depth writes enabled at the start of every frame, including when an application left depth writes disabled. All participating layers use depth range 0..1. The helper restores the host's depth enable/function/mask/range, blend enable/functions/equations, line width and polygon offset settings after drawing.
 
+Canvas 2D radar, aeronautical-symbol/label, wind-barb and other screen-space overlays have no depth attachment and remain governed by explicit layer composition order. They are not expected to be occluded by map terrain. Moving those visualizations into world space would require a separate geometry/rendering contract, not a depth-mask change.
+
 For terrain/imagery/feature compositing, load terrain into `controller.terrainEngine`, enable WMS `drapeTerrain`, and add the layers to the existing manager. Opaque surfaces interact through depth; order still matters for 2D and partially transparent content. WFS `heightOffset` can separate ground markings from the terrain surface. WMS has a depth bias rather than changing sampled physical height.
 
 Terrain and contour sampling now preserves unknown/nodata cells. Such cells emit no terrain triangles or contour segments, so they cannot occlude valid features with an invented sea-level surface. Terrain color is opaque at the default layer opacity; set `TerrainLayer.opacity` explicitly for translucency. Previously the shader always multiplied opacity by 0.82.
@@ -30,7 +32,7 @@ WMS and WFS retain their current display dimension during creation/rebuild. Thei
 
 Raster depth bias is negative one constant unit, with zero slope bias, for coplanar surface imagery. The host owns attachments, resize handling, clearing and pass order. Existing demos/hosts using `new` must explicitly adopt the depth attachment contract. UI pipelines without depth can render in a subsequent color-only pass that loads the existing color attachment.
 
-The native desktop demo uses `with_depth` with a retained, single-sample `Depth32Float` attachment, recreated on nonzero surface resize and cleared to 1 for every map pass. Terrain, raster tiles and grid share that pass. A subsequent color-only pass loads the map color and draws egui, including radar targets and HUD panels, as screen overlays without terrain occlusion. Zero-sized windows skip redraws.
+The native desktop demo uses `with_depth` with a retained, single-sample `Depth32Float` attachment, recreated on nonzero surface resize and cleared to 1 for every map pass. Terrain, raster tiles and grid share that pass. A subsequent color-only pass loads the map color and draws egui, including radar targets and HUD panels, as screen overlays without terrain occlusion. Zero-sized windows skip redraws. Native styled WFS render tests also bind a matching depth attachment; the pipeline's legacy constructor remains explicitly depth-optional.
 
 `WgpuVolumetricPipeline::new` remains depthless for compatibility. Its opt-in `with_depth` variant accepts the host depth format, remaps clip Z to WGPU's 0..1 range, tests with `LessEqual`, and disables depth writes. Browser `VolumetricAirspaceLayer` similarly tests against depth, disables depth writes and restores host GL state; it renders only in 3D and uses the caller's layer order. These are ordered alpha blending paths, not order-independent transparency, and do not solve cyclic/intersecting transparent geometry.
 
