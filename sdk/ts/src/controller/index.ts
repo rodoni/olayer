@@ -9,6 +9,7 @@ import {
 import { LayerManager } from "../layers";
 import { MapDataStack, TerrainTileSource } from "../map_provider";
 import { TextureAtlasManager } from "../renderer/atlas";
+import { update3DPanLongitude } from "./longitude";
 import type { AltitudeMode, AltitudeUnknownPolicy } from "../types/altitude";
 
 export type ViewMode = "2D" | "2.5D" | "3D";
@@ -503,10 +504,19 @@ export class OlayerController {
           // Rotate camera in orbital 3D space
           const lonOffset = dx * 0.005;
           const latOffset = dy * 0.005;
-          this.centerLon = (this.centerLon - lonOffset) % (2 * Math.PI);
-          // Clamp latitude to avoid pole singularity flip
-          this.centerLat = Math.max(-Math.PI / 2 + 0.01, Math.min(Math.PI / 2 - 0.01, this.centerLat + latOffset));
-          this.projection.update_center(this.centerLat, this.centerLon);
+          // Clamp latitude to avoid pole singularity flip.
+          const nextCenterLat = Math.max(
+            -Math.PI / 2 + 0.01,
+            Math.min(Math.PI / 2 - 0.01, this.centerLat + latOffset),
+          );
+          const nextCenterLon = update3DPanLongitude(
+            nextCenterLat,
+            this.centerLon,
+            lonOffset,
+            this.projection,
+          );
+          this.centerLat = nextCenterLat;
+          this.centerLon = nextCenterLon;
         }
         return;
       }

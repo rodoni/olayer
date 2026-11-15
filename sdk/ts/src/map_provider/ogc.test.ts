@@ -18,8 +18,52 @@ describe("OGC request builders", () => {
   it("builds WFS and WCS requests with repeated parameters", () => {
     const wfs = buildWfsGetFeatureUrl({ endpoint: "https://example.test/wfs", typeName: "roads", crs: "EPSG:3857", bbox: [0, 1, 2, 3], count: 10 });
     const wcs = buildWcsGetCoverageUrl({ endpoint: "https://example.test/wcs", coverageId: "elevation", crs: "EPSG:4326", bounds: [0, 1, 2, 3], width: 64, height: 32 });
-    expect(wfs).toContain("BBOX=0%2C1%2C2%2C3&COUNT=10");
+    expect(wfs).toContain("BBOX=0%2C1%2C2%2C3%2CEPSG%3A3857&COUNT=10");
     expect(wcs).toContain("SUBSET=x%280%2C2%29&SUBSET=y%281%2C3%29");
+  });
+
+  it("makes WFS BBOX axis order explicit for EPSG:4326", () => {
+    const bounds = [-48, -24, -46.5, -23] as const;
+    const xyUrl = buildWfsGetFeatureUrl({
+      endpoint: "https://example.test/wfs",
+      typeName: "stations",
+      crs: "EPSG:4326",
+      bbox: bounds,
+    });
+    const explicitXyUrl = buildWfsGetFeatureUrl({
+      endpoint: "https://example.test/wfs",
+      typeName: "stations",
+      crs: "EPSG:4326",
+      bbox: bounds,
+      bboxAxisOrder: "xy",
+    });
+    const crsAxisUrl = buildWfsGetFeatureUrl({
+      endpoint: "https://example.test/wfs",
+      typeName: "stations",
+      crs: "EPSG:4326",
+      bbox: bounds,
+      bboxAxisOrder: "crs",
+    });
+
+    expect(xyUrl).toContain("BBOX=-48%2C-24%2C-46.5%2C-23%2CEPSG%3A4326");
+    expect(explicitXyUrl).toContain("BBOX=-48%2C-24%2C-46.5%2C-23%2CEPSG%3A4326");
+    expect(crsAxisUrl).toContain("BBOX=-24%2C-48%2C-23%2C-46.5%2CEPSG%3A4326");
+    for (const crs of [
+      "urn:ogc:def:crs:EPSG::4326",
+      "urn:x-ogc:def:crs:EPSG:4326",
+      "http://www.opengis.net/def/crs/EPSG/0/4326",
+      "http://www.opengis.net/gml/srs/epsg.xml#4326",
+    ]) {
+      const aliasUrl = buildWfsGetFeatureUrl({
+        endpoint: "https://example.test/wfs",
+        typeName: "stations",
+        crs,
+        bbox: bounds,
+        bboxAxisOrder: "crs",
+      });
+      expect(aliasUrl).toContain("BBOX=-24%2C-48%2C-23%2C-46.5%2C");
+    }
+    expect(bounds).toEqual([-48, -24, -46.5, -23]);
   });
 
   it("rejects invalid dimensions and bounds", () => {

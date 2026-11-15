@@ -1,7 +1,7 @@
 use olayer_map_core::{
     BoundingBox, Capabilities, CoordinateReferenceSystem, QueryParameter, ServiceType, UrlParts,
-    WcsRequestBuilder, WfsRequestBuilder, WmsRequestBuilder, INVALID_CAPABILITIES, INVALID_WCS,
-    INVALID_WFS,
+    WcsRequestBuilder, WfsBboxAxisOrder, WfsRequestBuilder, WmsRequestBuilder,
+    INVALID_CAPABILITIES, INVALID_WCS, INVALID_WFS,
 };
 use std::num::NonZeroU32;
 
@@ -55,6 +55,52 @@ fn wms_13_changes_only_wire_axis_order() {
         assert!(url.ends_with("#f"));
         assert_eq!(request.bounds, bounds);
     }
+}
+
+#[test]
+fn wfs_bbox_serializes_its_coordinate_reference_system() {
+    let projected = CoordinateReferenceSystem::epsg(3857).unwrap();
+    let request = WfsRequestBuilder::new(
+        UrlParts::new("https://example.test/geoserver", "ows"),
+        "roads",
+    )
+    .crs(projected)
+    .bbox([-5_400_000.0, -2_900_000.0, -5_100_000.0, -2_500_000.0])
+    .get_feature()
+    .unwrap();
+
+    assert!(request
+        .url()
+        .contains("BBOX=-5400000%2C-2900000%2C-5100000%2C-2500000%2CEPSG%3A3857"));
+}
+
+#[test]
+fn wfs_geographic_bbox_can_use_authority_axis_order() {
+    let geographic = CoordinateReferenceSystem::epsg(4326).unwrap();
+    let xy_request = WfsRequestBuilder::new(
+        UrlParts::new("https://example.test/geoserver", "ows"),
+        "stations",
+    )
+    .crs(geographic)
+    .bbox([-48.0, -24.0, -46.5, -23.0])
+    .get_feature()
+    .unwrap();
+    let request = WfsRequestBuilder::new(
+        UrlParts::new("https://example.test/geoserver", "ows"),
+        "stations",
+    )
+    .crs(geographic)
+    .bbox([-48.0, -24.0, -46.5, -23.0])
+    .bbox_axis_order(WfsBboxAxisOrder::Crs)
+    .get_feature()
+    .unwrap();
+
+    assert!(xy_request
+        .url()
+        .contains("BBOX=-48%2C-24%2C-46.5%2C-23%2CEPSG%3A4326"));
+    assert!(request
+        .url()
+        .contains("BBOX=-24%2C-48%2C-23%2C-46.5%2CEPSG%3A4326"));
 }
 
 #[test]

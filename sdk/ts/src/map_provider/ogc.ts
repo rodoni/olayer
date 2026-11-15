@@ -1,4 +1,6 @@
 export type OgcBounds = readonly [minX: number, minY: number, maxX: number, maxY: number];
+/** BBOX wire-order choice; `crs` reorders only recognized EPSG:4326 identifiers. */
+export type WfsBboxAxisOrder = "xy" | "crs";
 
 export interface WmsMapRequestOptions {
   readonly endpoint: string;
@@ -17,7 +19,10 @@ export interface WfsFeatureRequestOptions {
   readonly endpoint: string;
   readonly typeName: string;
   readonly crs: string;
+  /** Optional bounds in `[minX, minY, maxX, maxY]` tuple order. */
   readonly bbox?: OgcBounds;
+  /** Defaults to xy; `crs` writes EPSG:4326 in latitude/longitude order. */
+  readonly bboxAxisOrder?: WfsBboxAxisOrder;
   readonly outputFormat?: string;
   readonly count?: number;
 }
@@ -85,6 +90,18 @@ export function buildWmsGetMapUrl(options: WmsMapRequestOptions): string {
   ]);
 }
 
+const EPSG_4326_CRS_IDENTIFIERS: ReadonlySet<string> = new Set([
+  "EPSG:4326",
+  "URN:OGC:DEF:CRS:EPSG::4326",
+  "URN:X-OGC:DEF:CRS:EPSG:4326",
+  "HTTP://WWW.OPENGIS.NET/DEF/CRS/EPSG/0/4326",
+  "HTTP://WWW.OPENGIS.NET/GML/SRS/EPSG.XML#4326",
+]);
+
+function isEpsg4326(crs: string): boolean {
+  return EPSG_4326_CRS_IDENTIFIERS.has(crs.trim().toUpperCase());
+}
+
 /** Builds a deterministic WFS 2.0.0 GetFeature URL. */
 export function buildWfsGetFeatureUrl(options: WfsFeatureRequestOptions): string {
   if (options.typeName.length === 0 || options.crs.length === 0) throw new TypeError("WFS type name and CRS are required");
@@ -98,7 +115,12 @@ export function buildWfsGetFeatureUrl(options: WfsFeatureRequestOptions): string
     ["SRSNAME", options.crs],
     ["OUTPUTFORMAT", options.outputFormat ?? "application/geo+json"],
   ];
-  if (options.bbox) entries.push(["BBOX", options.bbox.join(",")]);
+  if (options.bbox) {
+    const bbox = options.bboxAxisOrder === "crs" && isEpsg4326(options.crs)
+      ? [options.bbox[1], options.bbox[0], options.bbox[3], options.bbox[2]]
+      : options.bbox;
+    entries.push(["BBOX", [...bbox, options.crs].join(",")]);
+  }
   if (options.count !== undefined) entries.push(["COUNT", String(options.count)]);
   return queryUrl(options.endpoint, entries);
 }

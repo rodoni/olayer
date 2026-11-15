@@ -5,10 +5,10 @@ use olayer_core::projections::{
 use olayer_native::wgpu_cpu_vertex_pipeline::{screen_size_in_points, ProjectionViewport};
 use olayer_native::wgpu_gpu_pipeline::TerrainStyle;
 use olayer_native::{
-    project_lla_to_screen, GeoserverWmtsSource, MapDataSource, NativeController,
-    NativeLayerManager, NativeMapDataStack, RasterTileUpload, WgpuCpuVertexPipeline,
-    WgpuGpuPipeline,
+    project_lla_to_screen, MapDataSource, NativeController, NativeLayerManager, NativeMapDataStack,
+    RasterTileUpload, WgpuCpuVertexPipeline, WgpuGpuPipeline,
 };
+use std::io::Read;
 use std::sync::Arc;
 use winit::{
     event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
@@ -23,6 +23,68 @@ mod ui;
 use sim::SimulatedTarget;
 
 const MAP_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const MAX_DEMO_GEOTIFF_BYTES: usize = 64 * 1024 * 1024;
+const DEFAULT_WMTS_URL: &str = "http://localhost:8080/geoserver/gwc/service/wmts";
+const DEFAULT_WMTS_LAYER: &str = "olayer:world_map";
+
+fn configured_wmts_value(value: Option<String>, default: &str) -> String {
+    value
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| default.to_owned())
+}
+
+fn has_wmts_overrides(url: Option<&str>, layer: Option<&str>) -> bool {
+    matches!(
+        (url, layer),
+        (Some(url), Some(layer)) if !url.trim().is_empty() && !layer.trim().is_empty()
+    )
+}
+
+fn configured_projection_name(value: Option<String>) -> std::io::Result<String> {
+    let projection_name = configured_wmts_value(value, "Stereographic");
+    match projection_name.as_str() {
+        "Stereographic" | "LCC" | "Mercator" | "2.5D" | "3D" => Ok(projection_name),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_VIEW_MODE must be Stereographic, LCC, Mercator, 2.5D, or 3D",
+        )),
+    }
+}
+
+fn read_bounded(reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+    let sentinel_limit = u64::try_from(max_bytes)
+        .ok()
+        .and_then(|max_bytes| max_bytes.checked_add(1))
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid byte limit")
+        })?;
+    let mut bytes = Vec::new();
+    reader.take(sentinel_limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "GeoTIFF exceeds the native demo byte limit",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn request_visible_tiles(
+    visible_keys: &std::collections::HashSet<String>,
+    mut request: impl FnMut(u32, u32, u32),
+) {
+    for key in visible_keys {
+        let mut parts = key.split('/');
+        if let (Some(z), Some(x), Some(y), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
+            if let (Ok(z), Ok(x), Ok(y)) = (z.parse(), x.parse(), y.parse()) {
+                request(x, y, z);
+            }
+        }
+    }
+}
 
 fn create_map_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     // A view retains its texture; clamp the initial allocation for zero-sized windows.
@@ -146,67 +208,105 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         WgpuGpuPipeline::with_depth(&device, config.format, Some(MAP_DEPTH_FORMAT));
     let cpu_pipeline = WgpuCpuVertexPipeline::new();
 
-    // Load mock DTED Level 0 tiles for São Paulo TMA area using MapDataStack
-    for lat in -25i32..=-22i32 {
-        for lon in -48i32..=-45i32 {
-            let lat_str = format!("{:02}0000{}", lat.abs(), if lat < 0 { "S" } else { "N" });
-            let lon_str = format!("{:03}0000{}", lon.abs(), if lon < 0 { "W" } else { "E" });
+    if let Some(path) = std::env::var_os("OLAYER_TERRAIN_GEOTIFF") {
+        let file = std::fs::File::open(path)?;
+        let bytes = read_bounded(file, MAX_DEMO_GEOTIFF_BYTES)?;
+        controller.terrain.clear_all();
+        controller
+            .terrain
+            .load_geotiff_tile(&bytes)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+    } else {
+        // Load mock DTED Level 0 tiles for São Paulo TMA area using MapDataStack.
+        for lat in -25i32..=-22i32 {
+            for lon in -48i32..=-45i32 {
+                let lat_str = format!("{:02}0000{}", lat.abs(), if lat < 0 { "S" } else { "N" });
+                let lon_str = format!("{:03}0000{}", lon.abs(), if lon < 0 { "W" } else { "E" });
 
-            // Build mock DTED Level 0 binary tile
-            let col_size = 11 + 100 * 2;
-            let total_size = 3428 + 100 * col_size;
-            let mut data = vec![32u8; total_size];
-            data[0..4].copy_from_slice(b"UHL1");
-            data[4..12].copy_from_slice(format!("{: <8}", lon_str).as_bytes());
-            data[12..20].copy_from_slice(format!("{: <8}", lat_str).as_bytes());
-            data[20..24].copy_from_slice(b"0300");
-            data[24..28].copy_from_slice(b"0300");
-            data[47..51].copy_from_slice(b"0100");
-            data[51..55].copy_from_slice(b"0100");
+                // Build mock DTED Level 0 binary tile
+                let col_size = 11 + 100 * 2;
+                let total_size = 3428 + 100 * col_size;
+                let mut data = vec![32u8; total_size];
+                data[0..4].copy_from_slice(b"UHL1");
+                data[4..12].copy_from_slice(format!("{: <8}", lon_str).as_bytes());
+                data[12..20].copy_from_slice(format!("{: <8}", lat_str).as_bytes());
+                data[20..24].copy_from_slice(b"0300");
+                data[24..28].copy_from_slice(b"0300");
+                data[47..51].copy_from_slice(b"0100");
+                data[51..55].copy_from_slice(b"0100");
 
-            let mut offset = 3428;
-            for c in 0..100 {
-                data[offset] = 0xAA;
-                let val_offset = offset + 7;
-                for r in 0..100 {
-                    let lat_fraction = r as f64 / 100.0;
-                    let lon_fraction = c as f64 / 100.0;
-                    let elevation = (500.0
-                        + 400.0
-                            * (lat_fraction * std::f64::consts::PI * 4.0).sin()
-                            * (lon_fraction * std::f64::consts::PI * 4.0).cos())
-                        as i16;
-                    let be = elevation.to_be_bytes();
-                    let idx = val_offset + r * 2;
-                    data[idx] = be[0];
-                    data[idx + 1] = be[1];
+                let mut offset = 3428;
+                for c in 0..100 {
+                    data[offset] = 0xAA;
+                    let val_offset = offset + 7;
+                    for r in 0..100 {
+                        let lat_fraction = r as f64 / 100.0;
+                        let lon_fraction = c as f64 / 100.0;
+                        let elevation = (500.0
+                            + 400.0
+                                * (lat_fraction * std::f64::consts::PI * 4.0).sin()
+                                * (lon_fraction * std::f64::consts::PI * 4.0).cos())
+                            as i16;
+                        let be = elevation.to_be_bytes();
+                        let idx = val_offset + r * 2;
+                        data[idx] = be[0];
+                        data[idx + 1] = be[1];
+                    }
+                    let checksum_end = offset + 7 + 100 * 2;
+                    let checksum = data[offset..checksum_end]
+                        .iter()
+                        .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(*byte)));
+                    data[checksum_end..checksum_end + 4].copy_from_slice(&checksum.to_be_bytes());
+                    offset += col_size;
                 }
-                let checksum_end = offset + 7 + 100 * 2;
-                let checksum = data[offset..checksum_end]
-                    .iter()
-                    .fold(0u32, |sum, byte| sum.wrapping_add(u32::from(*byte)));
-                data[checksum_end..checksum_end + 4].copy_from_slice(&checksum.to_be_bytes());
-                offset += col_size;
-            }
 
-            map_data_stack
-                .load_dted_buffer(&data, &mut controller.terrain)
-                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+                map_data_stack
+                    .load_dted_buffer(&data, &mut controller.terrain)
+                    .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            }
         }
     }
 
     // App state
     let mut simulated_targets: Vec<SimulatedTarget> = Vec::new();
     let mut selected_target_id: Option<Arc<str>> = None;
-    let mut projection_name = "Stereographic".to_string();
+    let mut projection_name = configured_projection_name(std::env::var("OLAYER_VIEW_MODE").ok())?;
+    if projection_name == "3D" {
+        controller.view_mode = "3D".to_owned();
+    } else if projection_name != "Stereographic" {
+        let projection = projection_for_selection(&projection_name, controller.camera.center)?
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("could not initialize projection {projection_name}"),
+                )
+            })?;
+        controller.projection = projection;
+        controller.view_mode = if projection_name == "2.5D" {
+            "2.5D".to_owned()
+        } else {
+            "2D".to_owned()
+        };
+    }
 
     // GeoServer Integration State
-    let mut geoserver_url = "http://localhost:8080/geoserver/gwc/service/wmts".to_string();
-    let mut geoserver_layer = "olayer:world_map".to_string();
-    let mut geoserver_source: Option<GeoserverWmtsSource> = None;
+    let wmts_url_override = std::env::var("OLAYER_WMTS_URL").ok();
+    let wmts_layer_override = std::env::var("OLAYER_WMTS_LAYER").ok();
+    let auto_connect_wmts =
+        has_wmts_overrides(wmts_url_override.as_deref(), wmts_layer_override.as_deref());
+    let mut geoserver_url = configured_wmts_value(wmts_url_override, DEFAULT_WMTS_URL);
+    let mut geoserver_layer = configured_wmts_value(wmts_layer_override, DEFAULT_WMTS_LAYER);
+    let mut geoserver_source = if auto_connect_wmts {
+        let source =
+            controller.create_geoserver_source("geoserver", &geoserver_url, &geoserver_layer);
+        map_data_stack.register_source(Box::new(source.clone()))?;
+        Some(source)
+    } else {
+        None
+    };
     let mut tile_zoom: u32 = 10;
     let mut auto_zoom = true;
-    let mut auto_fetch_tiles = false;
+    let mut auto_fetch_tiles = auto_connect_wmts;
     let mut terrain_exaggeration = 1.0f32;
     let mut terrain_render_mode = 0u32;
     let mut terrain_azimuth = 315.0f32;
@@ -299,6 +399,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         // Calculate visible tile keys in the viewport
                         let visible_keys = tiles::compute_visible_tile_keys(&controller, tile_zoom);
+
+                        // Tile requests are independent of the HUD panel's visibility.
+                        if auto_fetch_tiles {
+                            if let Some(source) = geoserver_source.as_ref() {
+                                request_visible_tiles(&visible_keys, |x, y, z| {
+                                    source.load_tile(x, y, z)
+                                });
+                            }
+                        }
 
                         // Sync loaded tiles from GeoServer source to GPU textures
                         if let Some(ref source) = geoserver_source {
@@ -418,7 +527,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                      ui.add(egui::Slider::new(&mut terrain_contour_interval, 0.0..=500.0).text("Contour interval (0=off)"));
 
                                     ui.separator();
-                                    ui.collapsing("🗺️ GeoServer WMTS Connection", |ui| {
+                                     egui::CollapsingHeader::new("🗺️ GeoServer WMTS Connection")
+                                         .default_open(auto_connect_wmts)
+                                         .show(ui, |ui| {
                                         ui.horizontal(|ui| {
                                             ui.label("Base URL:");
                                             ui.text_edit_singleline(&mut geoserver_url);
@@ -466,27 +577,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                  return;
                                              };
 
-                                            if auto_fetch_tiles {
-                                                for key in &visible_keys {
-                                                    let parts: Vec<&str> = key.split('/').collect();
-                                                    if parts.len() == 3 {
-                                                        if let (Ok(z), Ok(x), Ok(y)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
-                                                            source.load_tile(x, y, z);
-                                                        }
-                                                    }
-                                                }
-                                            }
-
                                             ui.horizontal(|ui| {
                                                 if ui.button("📥 Request Visible Tiles").clicked() {
-                                                    for key in &visible_keys {
-                                                        let parts: Vec<&str> = key.split('/').collect();
-                                                        if parts.len() == 3 {
-                                                            if let (Ok(z), Ok(x), Ok(y)) = (parts[0].parse::<u32>(), parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
-                                                                source.load_tile(x, y, z);
-                                                            }
-                                                        }
-                                                    }
+                                                    request_visible_tiles(&visible_keys, |x, y, z| {
+                                                        source.load_tile(x, y, z)
+                                                    });
                                                 }
                                                 if ui.button("🗑 Clear Cache").clicked() {
                                                     let mut source_mut = source.clone();
@@ -916,4 +1011,82 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::io::{Cursor, ErrorKind};
+
+    use super::{
+        configured_projection_name, configured_wmts_value, has_wmts_overrides, read_bounded,
+        request_visible_tiles,
+    };
+
+    #[test]
+    fn bounded_geotiff_read_accepts_limit() {
+        let bytes = read_bounded(Cursor::new([1, 2, 3, 4]), 4).unwrap();
+        assert_eq!(bytes, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn bounded_geotiff_read_rejects_one_byte_over_limit() {
+        let error = read_bounded(Cursor::new([1, 2, 3, 4]), 3).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn wmts_configuration_uses_defaults_for_missing_or_blank_values() {
+        assert_eq!(configured_wmts_value(None, "default"), "default");
+        assert_eq!(
+            configured_wmts_value(Some("  \t".to_owned()), "default"),
+            "default"
+        );
+    }
+
+    #[test]
+    fn wmts_configuration_trims_explicit_values() {
+        assert_eq!(
+            configured_wmts_value(Some(" https://example.test/wmts ".to_owned()), "default"),
+            "https://example.test/wmts"
+        );
+    }
+
+    #[test]
+    fn native_demo_autoconnects_only_when_both_wmts_overrides_are_nonempty() {
+        assert!(has_wmts_overrides(
+            Some("https://example.test/wmts"),
+            Some("ne:world")
+        ));
+        assert!(!has_wmts_overrides(Some("https://example.test/wmts"), None));
+        assert!(!has_wmts_overrides(Some("  "), Some("ne:world")));
+    }
+
+    #[test]
+    fn visible_tiles_are_requested_independently_of_hud_state() {
+        let keys = HashSet::from(["8/93/147".to_owned(), "8/94/147".to_owned()]);
+        let mut received = Vec::new();
+        request_visible_tiles(&keys, |x, y, z| received.push((x, y, z)));
+        received.sort_unstable();
+        assert_eq!(received, [(93, 147, 8), (94, 147, 8)]);
+    }
+
+    #[test]
+    fn native_demo_view_mode_uses_validated_startup_selection() {
+        assert_eq!(configured_projection_name(None).unwrap(), "Stereographic");
+        assert_eq!(
+            configured_projection_name(Some(" 3D ".to_owned())).unwrap(),
+            "3D"
+        );
+        assert_eq!(
+            configured_projection_name(Some("2.5D".to_owned())).unwrap(),
+            "2.5D"
+        );
+        assert_eq!(
+            configured_projection_name(Some("invalid".to_owned()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
 }

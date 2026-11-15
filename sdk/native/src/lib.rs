@@ -19,6 +19,7 @@ pub use map_provider::sources::{WmsAtlasImage, WmsWrappedMapSource, WmsWrappedMa
 pub use map_provider::{GeoserverWmtsSource, MapDataSource, NativeMapDataStack, TerrainDataSource};
 pub use native_controller::NativeController;
 pub use native_layer_manager::{Layer, NativeLayerManager};
+pub use olayer_map_core::WfsBboxAxisOrder;
 pub use tools::{
     CompassRoseConfig, HistoryDot, HoldingPatternConfig, IlsConeConfig, IlsGeometry, IlsTickMark,
     PplLeader, PplTick, RangeRingsConfig, RblMeasurement, SnailTrailManager, TacticalToolsManager,

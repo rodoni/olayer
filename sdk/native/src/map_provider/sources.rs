@@ -7,8 +7,8 @@ use super::NativeMapDataError;
 use olayer_core::terrain::TerrainEngine;
 use olayer_map_core::{
     BoundingBox, CoordinateReferenceSystem, Coverage, CoverageSampleType, FeatureCollection,
-    ImageFormat, MapImage, UrlParts, VectorFormat, WcsRequestBuilder, WfsRequestBuilder,
-    WmsRequestBuilder, WrappedGeographicExtentDegrees,
+    ImageFormat, MapImage, UrlParts, VectorFormat, WcsRequestBuilder, WfsBboxAxisOrder,
+    WfsRequestBuilder, WmsRequestBuilder, WrappedGeographicExtentDegrees,
 };
 use std::{convert::TryFrom, num::NonZeroU32};
 
@@ -270,6 +270,7 @@ pub struct WfsFeatureSource<T> {
     type_name: String,
     crs: CoordinateReferenceSystem,
     bbox: Option<[f64; 4]>,
+    bbox_axis_order: WfsBboxAxisOrder,
     count: Option<u32>,
 }
 
@@ -286,12 +287,23 @@ impl<T: super::ogc::OgcTransport> WfsFeatureSource<T> {
             type_name: type_name.into(),
             crs,
             bbox: None,
+            bbox_axis_order: WfsBboxAxisOrder::Xy,
             count: None,
         }
     }
 
+    /// Sets BBOX bounds in `[min_x, min_y, max_x, max_y]` tuple order.
     pub fn bbox(mut self, bbox: [f64; 4]) -> Self {
         self.bbox = Some(bbox);
+        self
+    }
+
+    /// Selects the serialized axis order for a WFS BBOX query.
+    ///
+    /// [`WfsBboxAxisOrder::Crs`] applies EPSG:4326 latitude/longitude order;
+    /// other supported EPSG coordinate systems remain x/y.
+    pub fn bbox_axis_order(mut self, axis_order: WfsBboxAxisOrder) -> Self {
+        self.bbox_axis_order = axis_order;
         self
     }
 
@@ -303,6 +315,7 @@ impl<T: super::ogc::OgcTransport> WfsFeatureSource<T> {
     pub fn fetch(&self) -> Result<FeatureCollection, NativeMapDataError> {
         let mut builder = WfsRequestBuilder::new(self.endpoint.clone(), self.type_name.clone())
             .crs(self.crs)
+            .bbox_axis_order(self.bbox_axis_order)
             .output_format(VectorFormat::GeoJson);
         if let Some(bbox) = self.bbox {
             builder = builder.bbox(bbox);
@@ -576,6 +589,33 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("REQUEST=GetFeature"));
+    }
+
+    #[test]
+    fn wfs_source_can_request_epsg4326_bbox_in_crs_axis_order() {
+        let requested_url = Arc::new(Mutex::new(None));
+        let source = WfsFeatureSource::new(
+            NativeOgcClient::new(
+                FakeTransport {
+                    response: br#"{"type":"FeatureCollection","features":[]}"#.to_vec(),
+                    url: requested_url.clone(),
+                },
+                NonZeroUsize::new(1024).unwrap(),
+            ),
+            UrlParts::new("https://example.test", "wfs"),
+            "stations",
+            CoordinateReferenceSystem::epsg(4326).unwrap(),
+        )
+        .bbox([-48.0, -24.0, -46.5, -23.0])
+        .bbox_axis_order(WfsBboxAxisOrder::Crs);
+
+        source.fetch().unwrap();
+        assert!(requested_url
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .contains("BBOX=-24%2C-48%2C-23%2C-46.5%2CEPSG%3A4326"));
     }
 
     #[test]

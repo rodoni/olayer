@@ -15,6 +15,16 @@ pub struct Feature {
     pub properties: BTreeMap<String, Value>,
 }
 
+/// Coordinate order used when serializing a WFS 2.0 `BBOX` parameter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WfsBboxAxisOrder {
+    /// Serialize the supplied `[min_x, min_y, max_x, max_y]` tuple unchanged.
+    Xy,
+    /// Serialize EPSG:4326 coordinates in authority order (latitude, longitude).
+    /// Other currently supported EPSG coordinate systems retain x/y order.
+    Crs,
+}
+
 impl FeatureCollection {
     pub fn validate(
         crs: CoordinateReferenceSystem,
@@ -40,6 +50,7 @@ pub struct WfsGetFeatureRequest {
     pub type_name: String,
     pub crs: CoordinateReferenceSystem,
     pub output_format: VectorFormat,
+    /// Bounds already serialized in the requested BBOX axis order.
     pub bbox: Option<[f64; 4]>,
     pub count: Option<u32>,
 }
@@ -56,7 +67,14 @@ impl WfsGetFeatureRequest {
         if let Some(b) = self.bbox {
             p.push(QueryParameter::new(
                 "BBOX",
-                format!("{},{},{},{}", b[0], b[1], b[2], b[3]),
+                format!(
+                    "{},{},{},{},{}",
+                    b[0],
+                    b[1],
+                    b[2],
+                    b[3],
+                    self.crs.authority_code()
+                ),
             ));
         }
         if let Some(c) = self.count {
@@ -72,6 +90,7 @@ pub struct WfsRequestBuilder {
     crs: Option<CoordinateReferenceSystem>,
     output_format: VectorFormat,
     bbox: Option<[f64; 4]>,
+    bbox_axis_order: WfsBboxAxisOrder,
     count: Option<u32>,
 }
 impl WfsRequestBuilder {
@@ -82,6 +101,7 @@ impl WfsRequestBuilder {
             crs: None,
             output_format: VectorFormat::GeoJson,
             bbox: None,
+            bbox_axis_order: WfsBboxAxisOrder::Xy,
             count: None,
         }
     }
@@ -89,8 +109,18 @@ impl WfsRequestBuilder {
         self.crs = Some(value);
         self
     }
+    /// Sets the spatial BBOX in `[min_x, min_y, max_x, max_y]` order.
     pub fn bbox(mut self, value: [f64; 4]) -> Self {
         self.bbox = Some(value);
+        self
+    }
+    /// Selects how EPSG:4326 BBOX axes are written on the wire.
+    ///
+    /// The default [`WfsBboxAxisOrder::Xy`] preserves this builder's x/y tuple
+    /// convention. Select [`WfsBboxAxisOrder::Crs`] for services requiring
+    /// EPSG:4326 authority order (latitude, longitude).
+    pub fn bbox_axis_order(mut self, value: WfsBboxAxisOrder) -> Self {
+        self.bbox_axis_order = value;
         self
     }
     pub fn count(mut self, value: u32) -> Self {
@@ -116,12 +146,20 @@ impl WfsRequestBuilder {
                 return Err(MapError::new(INVALID_WFS, "invalid BBOX"));
             }
         }
+        let bbox = self.bbox.map(|[min_x, min_y, max_x, max_y]| {
+            if self.bbox_axis_order == WfsBboxAxisOrder::Crs && crs.authority_code() == "EPSG:4326"
+            {
+                [min_y, min_x, max_y, max_x]
+            } else {
+                [min_x, min_y, max_x, max_y]
+            }
+        });
         Ok(WfsGetFeatureRequest {
             endpoint: self.endpoint,
             type_name: self.type_name,
             crs,
             output_format: self.output_format,
-            bbox: self.bbox,
+            bbox,
             count: self.count,
         })
     }
