@@ -233,6 +233,246 @@ pub fn decode_wcs_tiff_band_coverage(
     decode_wcs_tiff_selected_band(bytes, bounds, nodata, Some(band_index))
 }
 
+/// Decodes a first-IFD WCS 1.x GeoTIFF float32 scalar grid using its actual
+/// EPSG:4326, PixelIsArea geographic corner bounds (longitude/latitude degrees).
+/// This opt-in API does not compare against requested dimensions or install terrain.
+///
+/// # Errors
+/// Returns `OgcDecode` for oversized inputs, unsupported or malformed GeoTIFF
+/// metadata, non-finite samples, or invalid geographic corner extents.
+///
+/// # Panics
+/// Does not intentionally panic on malformed input.
+pub fn decode_wcs1_geotiff_scalar_coverage(bytes: &[u8]) -> Result<Coverage, NativeMapDataError> {
+    const MAX_TIFF_BYTES: usize = 64 * 1024 * 1024;
+    if bytes.len() > MAX_TIFF_BYTES {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF exceeds the 64 MiB input budget".into(),
+        ));
+    }
+    reject_ambiguous_wcs1_directory(bytes)?;
+    let mut decoder = TiffDecoder::new(Cursor::new(bytes))
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    let mut limits = TiffLimits::default();
+    limits.decoding_buffer_size = MAX_TIFF_BYTES;
+    limits.intermediate_buffer_size = 16 * 1024 * 1024;
+    limits.ifd_value_size = 1024 * 1024;
+    decoder = decoder.with_limits(limits);
+
+    let (width, height) = decoder
+        .dimensions()
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    if width == 0
+        || height == 0
+        || width > 8_192
+        || height > 8_192
+        || u64::from(width)
+            .checked_mul(u64::from(height))
+            .is_none_or(|count| count > 8_388_608)
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF dimensions exceed supported limits".into(),
+        ));
+    }
+    if !matches!(decoder.colortype(), Ok(tiff::ColorType::Gray(32)))
+        || !matches!(
+            decoder.get_tag_unsigned::<u16>(TiffTag::SamplesPerPixel),
+            Ok(1)
+        )
+        || !matches!(
+            decoder.get_tag_unsigned::<u16>(TiffTag::SampleFormat),
+            Ok(3)
+        )
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF requires one float32 band".into(),
+        ));
+    }
+    // The existing scalar decoder independently enforces top-left orientation and
+    // validates the decoded image; reject unsupported transformation even if scale exists.
+    match decoder.get_tag(TiffTag::ModelTransformationTag) {
+        Err(tiff::TiffError::FormatError(tiff::TiffFormatError::RequiredTagNotFound(_))) => {}
+        _ => {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS1 GeoTIFF transformations are unsupported".into(),
+            ))
+        }
+    }
+    let scales = decoder
+        .get_tag_f64_vec(TiffTag::ModelPixelScaleTag)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    if scales.len() != 3
+        || !scales.iter().all(|v| v.is_finite())
+        || scales[0] <= 0.0
+        || scales[1] <= 0.0
+        || scales[2] != 0.0
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF requires finite north-up pixel scales".into(),
+        ));
+    }
+    let tie = decoder
+        .get_tag_f64_vec(TiffTag::ModelTiepointTag)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    if tie.len() != 6 || !tie.iter().all(|v| v.is_finite()) || tie[2] != 0.0 || tie[5] != 0.0 {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF requires one finite planar tiepoint".into(),
+        ));
+    }
+    let keys = decoder
+        .get_tag_u16_vec(TiffTag::GeoKeyDirectoryTag)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    if keys.len() < 4 || keys[0..3] != [1, 1, 0] || keys.len() != 4 + usize::from(keys[3]) * 4 {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF key directory is invalid".into(),
+        ));
+    }
+    let mut model = None;
+    let mut raster = None;
+    let mut geographic = None;
+    let mut prime_meridian = None;
+    let mut angular = None;
+    for entry in keys[4..].as_chunks::<4>().0 {
+        if entry[1] != 0 || entry[2] != 1 {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS1 GeoTIFF indirect keys are unsupported".into(),
+            ));
+        }
+        let slot = match entry[0] {
+            1024 => &mut model,
+            1025 => &mut raster,
+            2048 => &mut geographic,
+            2051 => &mut prime_meridian,
+            2054 => &mut angular,
+            _ => {
+                return Err(NativeMapDataError::OgcDecode(
+                    "WCS1 GeoTIFF key is unsupported".into(),
+                ))
+            }
+        };
+        if slot.replace(entry[3]).is_some() {
+            return Err(NativeMapDataError::OgcDecode(
+                "WCS1 GeoTIFF contains duplicate keys".into(),
+            ));
+        }
+    }
+    if model != Some(2)
+        || raster != Some(1)
+        || geographic != Some(4326)
+        || prime_meridian.is_some_and(|value| value != 8901)
+        || angular.is_some_and(|value| value != 9102)
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF requires geographic EPSG:4326 PixelIsArea degrees".into(),
+        ));
+    }
+    let nodata = match decoder.get_tag_ascii_string(TiffTag::GdalNodata) {
+        Ok(raw) => {
+            let value = raw
+                .trim_end_matches('\0')
+                .trim()
+                .parse::<f32>()
+                .map_err(|_| {
+                    NativeMapDataError::OgcDecode(
+                        "WCS1 GeoTIFF GDAL_NODATA must be finite float32".into(),
+                    )
+                })?;
+            if !value.is_finite() {
+                return Err(NativeMapDataError::OgcDecode(
+                    "WCS1 GeoTIFF GDAL_NODATA must be finite float32".into(),
+                ));
+            }
+            Some(f64::from(value))
+        }
+        Err(tiff::TiffError::FormatError(tiff::TiffFormatError::RequiredTagNotFound(_))) => None,
+        Err(error) => return Err(NativeMapDataError::OgcDecode(error.to_string())),
+    };
+
+    let west = tie[3] - tie[0] * scales[0];
+    let north = tie[4] + tie[1] * scales[1];
+    let east = west + f64::from(width) * scales[0];
+    let south = north - f64::from(height) * scales[1];
+    if !(-180.0..=180.0).contains(&west)
+        || !(-180.0..=180.0).contains(&east)
+        || !(-90.0..=90.0).contains(&south)
+        || !(-90.0..=90.0).contains(&north)
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF geographic extent is out of range".into(),
+        ));
+    }
+    let crs = CoordinateReferenceSystem::epsg(4326)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    let bounds = BoundingBox::new(west, south, east, north, crs)
+        .map_err(|error| NativeMapDataError::OgcDecode(error.to_string()))?;
+    let coverage = decode_wcs_tiff_selected_band(bytes, bounds, nodata, None)?;
+    if coverage.sample_type != CoverageSampleType::Float32
+        || coverage.width != width
+        || coverage.height != height
+    {
+        return Err(NativeMapDataError::OgcDecode(
+            "WCS1 GeoTIFF decoded grid differs from metadata".into(),
+        ));
+    }
+    Ok(coverage)
+}
+
+fn reject_ambiguous_wcs1_directory(bytes: &[u8]) -> Result<(), NativeMapDataError> {
+    let invalid =
+        || NativeMapDataError::OgcDecode("invalid or ambiguous WCS1 TIFF directory".into());
+    let endian = bytes.get(..2).ok_or_else(invalid)?;
+    let little = match endian {
+        b"II" => true,
+        b"MM" => false,
+        _ => return Err(invalid()),
+    };
+    let read_u16 = |at: usize| -> Result<u16, NativeMapDataError> {
+        let next = at.checked_add(2).ok_or_else(invalid)?;
+        let field = bytes.get(at..next).ok_or_else(invalid)?;
+        let raw = [field[0], field[1]];
+        Ok(if little {
+            u16::from_le_bytes(raw)
+        } else {
+            u16::from_be_bytes(raw)
+        })
+    };
+    let read_u32 = |at: usize| -> Result<u32, NativeMapDataError> {
+        let next = at.checked_add(4).ok_or_else(invalid)?;
+        let field = bytes.get(at..next).ok_or_else(invalid)?;
+        let raw = [field[0], field[1], field[2], field[3]];
+        Ok(if little {
+            u32::from_le_bytes(raw)
+        } else {
+            u32::from_be_bytes(raw)
+        })
+    };
+    if read_u16(2)? != 42 {
+        return Err(invalid());
+    }
+    let ifd = usize::try_from(read_u32(4)?).map_err(|_| invalid())?;
+    if ifd < 8 {
+        return Err(invalid());
+    }
+    let count = usize::from(read_u16(ifd)?);
+    if count == 0 || count > 256 {
+        return Err(invalid());
+    }
+    let first = ifd.checked_add(2).ok_or_else(invalid)?;
+    let next = first.checked_add(count * 12).ok_or_else(invalid)?;
+    if read_u32(next)? != 0 {
+        return Err(invalid());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(count);
+    for index in 0..count {
+        let offset = first + index * 12;
+        let tag = read_u16(offset)?;
+        if !seen.insert(tag) {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
 fn decode_wcs_tiff_selected_band(
     bytes: &[u8],
     bounds: BoundingBox,
@@ -504,6 +744,271 @@ pub fn decode_wcs_json_coverage(
 mod tests {
     use super::*;
     use tiff::encoder::{colortype, TiffEncoder};
+
+    const WCS1_GEOKEYS: [u16; 16] = [1, 1, 0, 3, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326];
+    const NOAA_GEOKEYS: [u16; 24] = [
+        1, 1, 0, 5, 1024, 0, 1, 2, 1025, 0, 1, 1, 2048, 0, 1, 4326, 2051, 0, 1, 8901, 2054, 0, 1,
+        9102,
+    ];
+
+    fn wcs1_geotiff(
+        width: u32,
+        height: u32,
+        scale: &[f64],
+        tiepoint: &[f64],
+        geokeys: &[u16],
+        nodata: Option<&str>,
+        samples: &[f32],
+    ) -> Vec<u8> {
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut image = encoder
+                .new_image::<colortype::Gray32Float>(width, height)
+                .unwrap();
+            image
+                .encoder()
+                .write_tag(TiffTag::ModelPixelScaleTag, scale)
+                .unwrap();
+            image
+                .encoder()
+                .write_tag(TiffTag::ModelTiepointTag, tiepoint)
+                .unwrap();
+            image
+                .encoder()
+                .write_tag(TiffTag::GeoKeyDirectoryTag, geokeys)
+                .unwrap();
+            if let Some(nodata) = nodata {
+                image
+                    .encoder()
+                    .write_tag(TiffTag::GdalNodata, nodata)
+                    .unwrap();
+            }
+            image.write_data(samples).unwrap();
+        }
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn wcs1_geotiff_uses_actual_pixel_area_corners_and_returned_dimensions() {
+        let bytes = wcs1_geotiff(
+            3,
+            2,
+            &[0.5, 0.25, 0.0],
+            &[1.0, 1.0, 0.0, 10.0, 20.0, 0.0],
+            &WCS1_GEOKEYS,
+            Some("-9999"),
+            &[1.0, -9999.0, 3.0, 4.0, 5.0, 6.0],
+        );
+        let coverage = decode_wcs1_geotiff_scalar_coverage(&bytes).unwrap();
+        assert_eq!((coverage.width, coverage.height), (3, 2));
+        assert_eq!(
+            coverage.bounds,
+            BoundingBox::new(
+                9.5,
+                19.75,
+                11.0,
+                20.25,
+                CoordinateReferenceSystem::epsg(4326).unwrap()
+            )
+            .unwrap()
+        );
+        assert_eq!(coverage.sample_type, CoverageSampleType::Float32);
+        assert_eq!(coverage.nodata, Some(-9999.0));
+        assert_eq!(
+            coverage.samples.as_ref(),
+            &[1.0, -9999.0, 3.0, 4.0, 5.0, 6.0]
+        );
+    }
+
+    #[test]
+    fn wcs1_geotiff_accepts_noaa_prime_meridian_and_normalizes_float32_nodata() {
+        let sentinel = "62.63285";
+        let nodata_sample = sentinel.parse::<f32>().unwrap();
+        let bytes = wcs1_geotiff(
+            2,
+            1,
+            &[1.0 / 240.0, 1.0 / 240.0, 0.0],
+            &[0.0, 0.0, 0.0, -25.0, 50.10416666666667, 0.0],
+            &NOAA_GEOKEYS,
+            Some(sentinel),
+            &[63.830875, nodata_sample],
+        );
+        let coverage = decode_wcs1_geotiff_scalar_coverage(&bytes).unwrap();
+        assert_eq!(coverage.nodata, Some(f64::from(nodata_sample)));
+        assert_eq!(coverage.samples[1], coverage.nodata.unwrap());
+    }
+
+    #[test]
+    fn wcs1_geotiff_rejects_duplicate_first_ifd_tags_and_secondary_images() {
+        let bytes = wcs1_geotiff(
+            2,
+            2,
+            &[0.25, 0.25, 0.0],
+            &[0.0, 0.0, 0.0, -25.0, 50.0, 0.0],
+            &NOAA_GEOKEYS,
+            Some("-9999"),
+            &[1.0; 4],
+        );
+        let first_ifd = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        let first_ifd = usize::try_from(first_ifd).unwrap();
+        let count = usize::from(u16::from_le_bytes(
+            bytes[first_ifd..first_ifd + 2].try_into().unwrap(),
+        ));
+        let mut duplicate = bytes.clone();
+        let height_tag = (0..count)
+            .map(|index| first_ifd + 2 + index * 12)
+            .find(|at| duplicate[*at..*at + 2] == 257_u16.to_le_bytes())
+            .unwrap();
+        duplicate[height_tag..height_tag + 2].copy_from_slice(&256_u16.to_le_bytes());
+        assert!(matches!(
+            decode_wcs1_geotiff_scalar_coverage(&duplicate),
+            Err(NativeMapDataError::OgcDecode(message)) if message.contains("ambiguous")
+        ));
+        let mut chained = bytes;
+        let next = first_ifd + 2 + count * 12;
+        chained[next..next + 4].copy_from_slice(&8_u32.to_le_bytes());
+        assert!(decode_wcs1_geotiff_scalar_coverage(&chained).is_err());
+    }
+
+    #[test]
+    fn wcs1_geotiff_rejects_unsupported_metadata_and_nonfinite_samples() {
+        let valid_tie = [0.0, 0.0, 0.0, 10.0, 20.0, 0.0];
+        let mut point_keys = WCS1_GEOKEYS;
+        point_keys[11] = 2;
+        let mut projected_keys = WCS1_GEOKEYS;
+        projected_keys[7] = 1;
+        let mut wrong_crs = WCS1_GEOKEYS;
+        wrong_crs[15] = 3857;
+        for (scale, tiepoint, keys, nodata, samples) in [
+            (
+                &[0.0, 0.25, 0.0][..],
+                &valid_tie[..],
+                &WCS1_GEOKEYS[..],
+                None,
+                &[1.0][..],
+            ),
+            (&[0.5, -0.25, 0.0], &valid_tie, &WCS1_GEOKEYS, None, &[1.0]),
+            (
+                &[0.5, 0.25, 0.0],
+                &[0.0, 0.0, 0.0, f64::NAN, 20.0, 0.0],
+                &WCS1_GEOKEYS,
+                None,
+                &[1.0],
+            ),
+            (&[0.5, 0.25, 0.0], &valid_tie, &point_keys, None, &[1.0]),
+            (&[0.5, 0.25, 0.0], &valid_tie, &projected_keys, None, &[1.0]),
+            (&[0.5, 0.25, 0.0], &valid_tie, &wrong_crs, None, &[1.0]),
+            (
+                &[0.5, 0.25, 0.0],
+                &valid_tie,
+                &WCS1_GEOKEYS,
+                Some("nan"),
+                &[1.0],
+            ),
+            (
+                &[0.5, 0.25, 0.0],
+                &valid_tie,
+                &WCS1_GEOKEYS,
+                None,
+                &[f32::NAN],
+            ),
+            (
+                &[0.5, 0.25, 0.0],
+                &[0.0, 0.0, 0.0, 179.9, 20.0, 0.0],
+                &WCS1_GEOKEYS,
+                None,
+                &[1.0],
+            ),
+        ] {
+            let bytes = wcs1_geotiff(1, 1, scale, tiepoint, keys, nodata, samples);
+            assert!(matches!(
+                decode_wcs1_geotiff_scalar_coverage(&bytes),
+                Err(NativeMapDataError::OgcDecode(_))
+            ));
+        }
+        let bytes = wcs1_geotiff(
+            1,
+            1,
+            &[0.5, 0.25, 0.0],
+            &valid_tie,
+            &WCS1_GEOKEYS,
+            None,
+            &[1.0],
+        );
+        assert_eq!(
+            decode_wcs1_geotiff_scalar_coverage(&bytes).unwrap().nodata,
+            None
+        );
+    }
+
+    #[test]
+    fn wcs1_geotiff_rejects_missing_tags_and_nonfloat_oriented_or_transformed_grids() {
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            encoder
+                .write_image::<colortype::Gray32Float>(1, 1, &[1.0])
+                .unwrap();
+        }
+        assert!(decode_wcs1_geotiff_scalar_coverage(bytes.get_ref()).is_err());
+        let mut bytes = Cursor::new(Vec::new());
+        {
+            let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+            let mut image = encoder.new_image::<colortype::Gray8>(1, 1).unwrap();
+            image
+                .encoder()
+                .write_tag(TiffTag::ModelPixelScaleTag, &[1.0_f64, 1.0, 0.0][..])
+                .unwrap();
+            image
+                .encoder()
+                .write_tag(
+                    TiffTag::ModelTiepointTag,
+                    &[0.0_f64, 0.0, 0.0, 10.0, 20.0, 0.0][..],
+                )
+                .unwrap();
+            image
+                .encoder()
+                .write_tag(TiffTag::GeoKeyDirectoryTag, &WCS1_GEOKEYS[..])
+                .unwrap();
+            image.write_data(&[1]).unwrap();
+        }
+        assert!(decode_wcs1_geotiff_scalar_coverage(bytes.get_ref()).is_err());
+        for unsupported_tag in [TiffTag::Orientation, TiffTag::ModelTransformationTag] {
+            let mut bytes = Cursor::new(Vec::new());
+            {
+                let mut encoder = TiffEncoder::new(&mut bytes).unwrap();
+                let mut image = encoder.new_image::<colortype::Gray32Float>(1, 1).unwrap();
+                image
+                    .encoder()
+                    .write_tag(TiffTag::ModelPixelScaleTag, &[1.0_f64, 1.0, 0.0][..])
+                    .unwrap();
+                image
+                    .encoder()
+                    .write_tag(
+                        TiffTag::ModelTiepointTag,
+                        &[0.0_f64, 0.0, 0.0, 10.0, 20.0, 0.0][..],
+                    )
+                    .unwrap();
+                image
+                    .encoder()
+                    .write_tag(TiffTag::GeoKeyDirectoryTag, &WCS1_GEOKEYS[..])
+                    .unwrap();
+                match unsupported_tag {
+                    TiffTag::Orientation => {
+                        image.encoder().write_tag(unsupported_tag, 6_u16).unwrap()
+                    }
+                    TiffTag::ModelTransformationTag => image
+                        .encoder()
+                        .write_tag(unsupported_tag, &[1.0_f64; 16][..])
+                        .unwrap(),
+                    _ => unreachable!("test only selects orientation and transformation"),
+                }
+                image.write_data(&[1.0]).unwrap();
+            }
+            assert!(decode_wcs1_geotiff_scalar_coverage(bytes.get_ref()).is_err());
+        }
+    }
 
     #[test]
     fn decodes_wms_png_into_map_image() {

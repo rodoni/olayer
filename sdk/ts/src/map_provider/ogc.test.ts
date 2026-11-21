@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildWcs1GetCoverageUrl } from "../index";
 import { buildWcsGetCoverageUrl, buildWfsGetFeatureUrl, buildWmsGetMapUrl } from "./ogc";
 
 describe("OGC request builders", () => {
@@ -20,6 +21,38 @@ describe("OGC request builders", () => {
     const wcs = buildWcsGetCoverageUrl({ endpoint: "https://example.test/wcs", coverageId: "elevation", crs: "EPSG:4326", bounds: [0, 1, 2, 3], width: 64, height: 32 });
     expect(wfs).toContain("BBOX=0%2C1%2C2%2C3%2CEPSG%3A3857&COUNT=10");
     expect(wcs).toContain("SUBSET=x%280%2C2%29&SUBSET=y%281%2C3%29");
+  });
+
+  it("builds opt-in WCS 1.0 CRS84 longitude/latitude requests without changing WCS 2", () => {
+    const options = {
+      endpoint: "https://example.test/wcs?token=1#view",
+      coverageId: "z",
+      bounds: { west: -25, south: 50, east: -24.9, north: 50.1 },
+      width: 16,
+      height: 16,
+    };
+    expect(buildWcs1GetCoverageUrl(options)).toBe(
+      "https://example.test/wcs?token=1&SERVICE=WCS&REQUEST=GetCoverage&VERSION=1.0.0&COVERAGE=z&CRS=OGC%3ACRS84&BBOX=-25%2C50%2C-24.9%2C50.1&WIDTH=16&HEIGHT=16&FORMAT=GeoTIFF_Float#view",
+    );
+    expect(buildWcsGetCoverageUrl({ ...options, bounds: [-25, 50, -24.9, 50.1], crs: "EPSG:4326" })).toContain("VERSION=2.0.1&COVERAGEID=z");
+  });
+
+  it("rejects ambiguous WCS 1 endpoints and unbounded CRS84 requests", () => {
+    const valid = { endpoint: "https://example.test/wcs", coverageId: "z", bounds: { west: -25, south: 50, east: -24.9, north: 50.1 }, width: 16, height: 16 };
+    for (const query of ["VERSION=2.0.1", "ser%76ice=WCS", "SUBSET=x(0,1)", "RESPONSE_CRS=EPSG:3857", "RESX=2", "RESY=2", "token=1;VERSION=2.0.1"]) {
+      expect(() => buildWcs1GetCoverageUrl({ ...valid, endpoint: `${valid.endpoint}?${query}` })).toThrowError(TypeError);
+    }
+    for (const bounds of [
+      { west: -25, south: 50, east: 181, north: 51 },
+      { west: -25, south: 50, east: -24, north: 91 },
+      { west: -25, south: 50, east: Number.NaN, north: 51 },
+    ]) {
+      expect(() => buildWcs1GetCoverageUrl({ ...valid, bounds })).toThrowError(RangeError);
+    }
+    for (const [width, height] of [[0, 16], [8193, 1], [8192, 8192]]) {
+      expect(() => buildWcs1GetCoverageUrl({ ...valid, width, height })).toThrowError(RangeError);
+    }
+    expect(buildWcs1GetCoverageUrl({ ...valid, width: 8192, height: 1024 })).toContain("WIDTH=8192&HEIGHT=1024");
   });
 
   it("makes WFS BBOX axis order explicit for EPSG:4326", () => {

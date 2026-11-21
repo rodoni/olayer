@@ -6,6 +6,9 @@ edition = "2021"
 [dependencies]
 olayer-core = { path = "../../../core" }
 olayer-native = { path = ".." }
+olayer-map-core.workspace = true
+ureq.workspace = true
+sha2.workspace = true
 winit = { version = "0.29", features = ["rwh_06"] }
 wgpu = "0.19"
 bytemuck = { version = "1.16", features = ["derive"] }

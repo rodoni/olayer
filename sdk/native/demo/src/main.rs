@@ -2,13 +2,26 @@ use olayer_core::geodesy::LatLon;
 use olayer_core::projections::{
     LambertConformalConic, Projection, ProjectionError, Stereographic, WebMercator,
 };
+use olayer_map_core::{BoundingBox, CoordinateReferenceSystem, Crs84LonLatBounds, UrlParts};
+use olayer_native::map_provider::{
+    ogc::{NativeOgcClient, OgcTransport, UreqTransport},
+    sources::WmsMapSource,
+    wcs1_terrain::NoaaEtopoBedGeoidSource,
+    NativeMapDataError,
+};
 use olayer_native::wgpu_cpu_vertex_pipeline::{screen_size_in_points, ProjectionViewport};
-use olayer_native::wgpu_gpu_pipeline::TerrainStyle;
+use olayer_native::wgpu_gpu_pipeline::{
+    wms::{WgpuWmsImage, WmsMeshOptions},
+    TerrainStyle,
+};
 use olayer_native::{
     project_lla_to_screen, MapDataSource, NativeController, NativeLayerManager, NativeMapDataStack,
     RasterTileUpload, WgpuCpuVertexPipeline, WgpuGpuPipeline,
 };
+use sha2::{Digest, Sha256};
 use std::io::Read;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::path::Path;
 use std::sync::Arc;
 use winit::{
     event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent},
@@ -24,6 +37,13 @@ use sim::SimulatedTarget;
 
 const MAP_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const MAX_DEMO_GEOTIFF_BYTES: usize = 64 * 1024 * 1024;
+const MAX_OFFLINE_NOAA_TIFF_BYTES: usize = 1024 * 1024;
+const NOAA_BED_WCS_URL: &str = "https://www.ngdc.noaa.gov/thredds/wcs/global/ETOPO2022/15s/15s_bed_elev_netcdf/ETOPO_2022_v1_15s_N60W030_bed.nc";
+const NOAA_GEOID_WCS_URL: &str = "https://www.ngdc.noaa.gov/thredds/wcs/global/ETOPO2022/15s/15s_geoid_netcdf/ETOPO_2022_v1_15s_N60W030_geoid.nc";
+const NOAA_BED_DERIVED_SHA256: &str =
+    "557ee464e781d3e46ee30db6bfef6fd65cd50060cf86f0d383265c7401808ea6";
+const NOAA_GEOID_DERIVED_SHA256: &str =
+    "e4f9a154efc3b8dddbe2c2e39a1f0400f73cb0b37101c5e0c31a16dbad4b36b5";
 const DEFAULT_WMTS_URL: &str = "http://localhost:8080/geoserver/gwc/service/wmts";
 const DEFAULT_WMTS_LAYER: &str = "olayer:world_map";
 
@@ -52,6 +72,73 @@ fn configured_projection_name(value: Option<String>) -> std::io::Result<String> 
     }
 }
 
+fn configured_noaa_wcs1(value: Option<std::ffi::OsString>) -> std::io::Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value.to_str() == Some("1") => Ok(true),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_TERRAIN_NOAA_WCS1 must be 1 when set",
+        )),
+    }
+}
+
+fn configured_noaa_wms(value: Option<std::ffi::OsString>) -> std::io::Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value.to_str() == Some("1") => Ok(true),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_TERRAIN_NOAA_WMS must be 1 when set",
+        )),
+    }
+}
+
+fn terrain_elevation_range(noaa_wcs1: bool) -> (f32, f32) {
+    if noaa_wcs1 {
+        // The selected ETOPO bed subset is deep Atlantic bathymetry, not land relief.
+        (-3600.0, -3000.0)
+    } else {
+        (0.0, 2500.0)
+    }
+}
+
+fn focus_camera_on_terrain(controller: &mut NativeController) {
+    if let Ok(height) = controller.terrain.get_elevation(
+        controller.camera.center.lat.to_degrees(),
+        controller.camera.center.lon.to_degrees(),
+    ) {
+        // Retain the last valid focal plane outside the local NOAA tile;
+        // snapping to sea level on a single unknown sample jumps the camera.
+        controller.camera.center.height = height;
+    }
+}
+
+fn install_noaa_pair<T: OgcTransport>(
+    controller: &mut NativeController,
+    transport: T,
+    max_bytes: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let limit = NonZeroUsize::new(max_bytes).ok_or("NOAA response byte limit must be nonzero")?;
+    let source = NoaaEtopoBedGeoidSource::new(
+        NativeOgcClient::new(transport, limit),
+        Crs84LonLatBounds::new(-25.0, 50.0, -24.9, 50.1)?,
+        16,
+        16,
+    )?;
+    source.install(&controller.terrain, "noaa-etopo")?;
+    focus_camera_on_terrain(controller);
+    Ok(())
+}
+
+fn hud_scroll_max_height(screen_height_points: f32) -> f32 {
+    if screen_height_points.is_finite() {
+        (screen_height_points - 72.0).max(1.0)
+    } else {
+        0.0
+    }
+}
+
 fn read_bounded(reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>> {
     let sentinel_limit = u64::try_from(max_bytes)
         .ok()
@@ -68,6 +155,66 @@ fn read_bounded(reader: impl Read, max_bytes: usize) -> std::io::Result<Vec<u8>>
         ));
     }
     Ok(bytes)
+}
+
+fn verify_noaa_tiff_hash(bytes: &[u8], expected: &str) -> std::io::Result<()> {
+    if format!("{:x}", Sha256::digest(bytes)) != expected {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "offline NOAA derivative checksum differs from the reviewed source pair",
+        ));
+    }
+    Ok(())
+}
+
+struct OfflineNoaaTransport {
+    bed: Box<[u8]>,
+    geoid: Box<[u8]>,
+}
+
+impl OfflineNoaaTransport {
+    fn from_directory(directory: &Path) -> std::io::Result<Self> {
+        let read_product = |name: &str, expected: &str| -> std::io::Result<Box<[u8]>> {
+            let bytes = read_bounded(
+                std::fs::File::open(directory.join(name))?,
+                MAX_OFFLINE_NOAA_TIFF_BYTES,
+            )?;
+            verify_noaa_tiff_hash(&bytes, expected)?;
+            Ok(bytes.into_boxed_slice())
+        };
+        Ok(Self {
+            bed: read_product(
+                "etopo-N60W030-bed-source-derived.tif",
+                NOAA_BED_DERIVED_SHA256,
+            )?,
+            geoid: read_product(
+                "etopo-N60W030-geoid-source-derived.tif",
+                NOAA_GEOID_DERIVED_SHA256,
+            )?,
+        })
+    }
+}
+
+impl OgcTransport for OfflineNoaaTransport {
+    fn get(&self, url: &str) -> Result<Vec<u8>, NativeMapDataError> {
+        self.get_bounded(url, MAX_OFFLINE_NOAA_TIFF_BYTES)
+    }
+
+    fn get_bounded(&self, url: &str, max_bytes: usize) -> Result<Vec<u8>, NativeMapDataError> {
+        let product = if url.starts_with(NOAA_BED_WCS_URL) {
+            &self.bed
+        } else if url.starts_with(NOAA_GEOID_WCS_URL) {
+            &self.geoid
+        } else {
+            return Err(NativeMapDataError::OgcTransport(
+                "offline NOAA transport received an unexpected source URL".into(),
+            ));
+        };
+        if product.len() > max_bytes {
+            return Err(NativeMapDataError::ResponseTooLarge { max_bytes });
+        }
+        Ok(product.to_vec())
+    }
 }
 
 fn request_visible_tiles(
@@ -196,11 +343,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut egui_renderer = egui_wgpu::Renderer::new(&device, config.format, None, 1);
 
     // Initialize Native SDK Components
-    let sp_lat = -23.62f64.to_radians();
-    let sp_lon = -46.65f64.to_radians();
+    let noaa_wcs1 = configured_noaa_wcs1(std::env::var_os("OLAYER_TERRAIN_NOAA_WCS1"))?;
+    let noaa_offline_dir = std::env::var_os("OLAYER_NOAA_OFFLINE_DIR");
+    if noaa_offline_dir.is_some() && !noaa_wcs1 {
+        return Err("OLAYER_NOAA_OFFLINE_DIR requires OLAYER_TERRAIN_NOAA_WCS1=1".into());
+    }
+    let noaa_wms_enabled = configured_noaa_wms(std::env::var_os("OLAYER_TERRAIN_NOAA_WMS"))?;
+    if noaa_wms_enabled && !noaa_wcs1 {
+        return Err("OLAYER_TERRAIN_NOAA_WMS requires OLAYER_TERRAIN_NOAA_WCS1=1".into());
+    }
+    if noaa_wcs1 && std::env::var_os("OLAYER_TERRAIN_GEOTIFF").is_some() {
+        return Err(
+            "OLAYER_TERRAIN_NOAA_WCS1 and OLAYER_TERRAIN_GEOTIFF are mutually exclusive".into(),
+        );
+    }
+    let (sp_lat, sp_lon) = if noaa_wcs1 {
+        (50.05f64.to_radians(), -24.95f64.to_radians())
+    } else {
+        (-23.62f64.to_radians(), -46.65f64.to_radians())
+    };
     let mut controller = NativeController::new(sp_lat, sp_lon)?;
     controller.camera.aspect_ratio = f64::from(size.width) / f64::from(size.height);
-    controller.camera.viewport_base_meters = 1000000.0;
+    controller.camera.viewport_base_meters = if noaa_wms_enabled {
+        50_000.0
+    } else {
+        1_000_000.0
+    };
 
     let mut layer_manager = NativeLayerManager::new();
     let mut map_data_stack = NativeMapDataStack::new();
@@ -208,7 +376,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         WgpuGpuPipeline::with_depth(&device, config.format, Some(MAP_DEPTH_FORMAT));
     let cpu_pipeline = WgpuCpuVertexPipeline::new();
 
-    if let Some(path) = std::env::var_os("OLAYER_TERRAIN_GEOTIFF") {
+    if noaa_wcs1 {
+        if let Some(directory) = noaa_offline_dir {
+            let transport = OfflineNoaaTransport::from_directory(Path::new(&directory))?;
+            install_noaa_pair(&mut controller, transport, MAX_OFFLINE_NOAA_TIFF_BYTES)?;
+            log::info!("Loaded pinned NOAA source-derived bed/geoid TIFFs, not WCS responses");
+        } else {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirects(0)
+                .build();
+            install_noaa_pair(
+                &mut controller,
+                UreqTransport::new(agent),
+                MAX_DEMO_GEOTIFF_BYTES,
+            )?;
+        }
+    } else if let Some(path) = std::env::var_os("OLAYER_TERRAIN_GEOTIFF") {
         let file = std::fs::File::open(path)?;
         let bytes = read_bounded(file, MAX_DEMO_GEOTIFF_BYTES)?;
         controller.terrain.clear_all();
@@ -288,6 +472,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "2D".to_owned()
         };
     }
+
+    let mut noaa_wms_gpu = if noaa_wms_enabled {
+        let crs = CoordinateReferenceSystem::epsg(4326)?;
+        let bounds = BoundingBox::new(-25.0, 49.99583333333334, -24.9, 50.10416666666667, crs)?;
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(30))
+            .redirects(0)
+            .build();
+        let client = NativeOgcClient::new(
+            UreqTransport::new(agent),
+            NonZeroUsize::new(16 * 1024 * 1024).expect("nonzero fixed WMS limit"),
+        );
+        let mut image = WmsMapSource::new(
+            client,
+            UrlParts::new(
+                "https://gis.ngdc.noaa.gov/arcgis/services/DEM_mosaics/DEM_all/ImageServer/WMSServer",
+                "",
+            ),
+            "DEM_all:ColorHillshade",
+            crs,
+            bounds,
+            NonZeroU32::new(256).expect("nonzero fixed WMS width"),
+            NonZeroU32::new(256).expect("nonzero fixed WMS height"),
+        )
+        .fetch()?;
+        for rgba in image.pixels.as_chunks_mut::<4>().0 {
+            rgba[3] = rgba[3].min(128);
+        }
+        Some(WgpuWmsImage::new_with_surface_offset(
+            &device,
+            &queue,
+            &gpu_pipeline,
+            &image,
+            &controller,
+            WmsMeshOptions {
+                subdivisions: 32,
+                drape_terrain: true,
+            },
+            25.0,
+        )?)
+    } else {
+        None
+    };
+    let mut noaa_wms_mesh_key = (
+        controller.view_mode.clone(),
+        projection_name.clone(),
+        controller.camera.center.lat.to_bits(),
+        controller.camera.center.lon.to_bits(),
+        controller.camera.zoom.to_bits(),
+        controller.camera.rotation.to_bits(),
+        controller.camera.pitch.to_bits(),
+        controller.camera.roll.to_bits(),
+    );
 
     // GeoServer Integration State
     let wmts_url_override = std::env::var("OLAYER_WMTS_URL").ok();
@@ -449,6 +686,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 .default_width(340.0)
                                 .resizable(false)
                                 .show(&egui_ctx, |ui| {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(hud_scroll_max_height(
+                                            ui.ctx().screen_rect().height(),
+                                        ))
+                                        .show(ui, |ui| {
                                     ui.label("Radar Hybrid Visualization Engine (Rust + WGPU)");
                                     ui.separator();
 
@@ -502,9 +744,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     ui.checkbox(&mut layer_manager.show_targets, "Show Radar Targets");
                                     ui.checkbox(&mut layer_manager.show_terrain_mesh, "Render Terrain Mesh");
                                     ui.checkbox(&mut layer_manager.show_terrain, "Show Raster Map");
-                                     if ui.add(egui::Slider::new(&mut terrain_exaggeration, 0.0..=5.0).text("Terrain exaggeration")).changed() {
-                                         gpu_pipeline.rebuild_terrain_buffers(&controller, &device, &queue, terrain_exaggeration);
-                                     }
+                                      if noaa_wms_enabled {
+                                          ui.label("Terrain exaggeration fixed at 1× for NOAA WMS draping");
+                                      } else if ui.add(egui::Slider::new(&mut terrain_exaggeration, 0.0..=5.0).text("Terrain exaggeration")).changed() {
+                                          gpu_pipeline.rebuild_terrain_buffers(&controller, &device, &queue, terrain_exaggeration);
+                                      }
                                      egui::ComboBox::from_label("Terrain visualization")
                                          .selected_text(match terrain_render_mode {
                                              1 => "Hillshade",
@@ -581,8 +825,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                 if ui.button("📥 Request Visible Tiles").clicked() {
                                                     request_visible_tiles(&visible_keys, |x, y, z| {
                                                         source.load_tile(x, y, z)
-                                                    });
-                                                }
+                                        });
+                        }
                                                 if ui.button("🗑 Clear Cache").clicked() {
                                                     let mut source_mut = source.clone();
                                                     source_mut.clear_cache();
@@ -662,10 +906,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                         controller.trigger_active();
                                     }
 
-                                    ui.separator();
-                                    ui.label(format!("Frame Rate: {:.1} FPS", calculated_fps));
-                                    ui.label(format!("Active Targets: {}", interpolated_targets.len()));
-                                  });
+                                     ui.separator();
+                                     ui.label(format!("Frame Rate: {:.1} FPS", calculated_fps));
+                                     ui.label(format!("Active Targets: {}", interpolated_targets.len()));
+                                   });
+                                    });
                         }
 
                         // Recompute after HUD input so a projection selection takes effect immediately.
@@ -697,12 +942,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             256,
                             bytemuck::cast_slice(&[0.0f32, 0.8f32, 0.4f32, 0.8f32]),
                         );
+                        let (min_elevation, max_elevation) = terrain_elevation_range(noaa_wcs1);
                         gpu_pipeline.set_terrain_style(
                             &queue,
                             &TerrainStyle {
                                 mode: terrain_render_mode,
-                                min_elevation: 0.0,
-                                max_elevation: 2500.0,
+                                min_elevation,
+                                max_elevation,
                                 aircraft_altitude: terrain_taws_altitude,
                                 light_azimuth_deg: terrain_azimuth,
                                 light_altitude_deg: 45.0,
@@ -783,6 +1029,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             &screen_descriptor,
                         );
 
+                        if let Some(wms) = noaa_wms_gpu.as_mut() {
+                            let current_wms_mesh_key = (
+                                controller.view_mode.clone(),
+                                projection_name.clone(),
+                                controller.camera.center.lat.to_bits(),
+                                controller.camera.center.lon.to_bits(),
+                                controller.camera.zoom.to_bits(),
+                                controller.camera.rotation.to_bits(),
+                                controller.camera.pitch.to_bits(),
+                                controller.camera.roll.to_bits(),
+                            );
+                            if current_wms_mesh_key != noaa_wms_mesh_key {
+                                if let Err(error) = wms.rebuild(&device, &controller) {
+                                    log::error!("NOAA WMS overlay geometry rebuild failed: {error}");
+                                    noaa_wms_gpu = None;
+                                } else {
+                                    noaa_wms_mesh_key = current_wms_mesh_key;
+                                }
+                            }
+                        }
+
                         let current_texture = match surface.get_current_texture() {
                             Ok(texture) => texture,
                             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -833,9 +1100,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                              }
 
                              // Draw Raster Map Tiles in WGPU
-                             if layer_manager.show_terrain {
-                                 gpu_pipeline.render_raster_tiles(&mut render_pass, &visible_keys);
-                             }
+                              if layer_manager.show_terrain {
+                                  gpu_pipeline.render_raster_tiles(&mut render_pass, &visible_keys);
+                                  if let Some(wms) = &noaa_wms_gpu {
+                                      wms.render(&gpu_pipeline, &mut render_pass);
+                                  }
+                              }
 
                              // Draw Grid Lines in WGPU
                              if layer_manager.show_grid {
@@ -893,6 +1163,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 } else {
                                     controller.camera.center.lon = (controller.camera.center.lon - dx as f64 * 0.005) % (2.0 * std::f64::consts::PI);
                                     controller.camera.center.lat = (controller.camera.center.lat + dy as f64 * 0.005).clamp(-std::f64::consts::FRAC_PI_2 + 0.01, std::f64::consts::FRAC_PI_2 - 0.01);
+                                    if noaa_wcs1 { focus_camera_on_terrain(&mut controller); }
                                     controller.projection.update_center(controller.camera.center.lat, controller.camera.center.lon);
                                 }
                             } else if controller.view_mode == "2.5D" && is_right_click_or_shift {
@@ -926,6 +1197,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                     if let Ok(lla) = controller.projection.unproject(new_cx, new_cy) {
                                         controller.camera.center = lla;
+                                        if noaa_wcs1 { focus_camera_on_terrain(&mut controller); }
                                         controller.projection.update_center(lla.lat, lla.lon);
                                         gpu_pipeline.rebuild_grid_buffers(&controller, &device, &queue);
                                         gpu_pipeline.rebuild_raster_tile_buffers(&device, &controller);
@@ -1019,9 +1291,12 @@ mod tests {
     use std::io::{Cursor, ErrorKind};
 
     use super::{
-        configured_projection_name, configured_wmts_value, has_wmts_overrides, read_bounded,
-        request_visible_tiles,
+        configured_noaa_wcs1, configured_noaa_wms, configured_projection_name,
+        configured_wmts_value, focus_camera_on_terrain, has_wmts_overrides, hud_scroll_max_height,
+        read_bounded, request_visible_tiles, terrain_elevation_range, verify_noaa_tiff_hash,
+        OfflineNoaaTransport, NOAA_BED_WCS_URL, NOAA_GEOID_WCS_URL,
     };
+    use olayer_native::map_provider::{ogc::OgcTransport, NativeMapDataError};
 
     #[test]
     fn bounded_geotiff_read_accepts_limit() {
@@ -1088,5 +1363,109 @@ mod tests {
                 .kind(),
             ErrorKind::InvalidInput
         );
+    }
+
+    #[test]
+    fn noaa_wcs1_demo_is_explicit_opt_in() {
+        assert!(!configured_noaa_wcs1(None).unwrap());
+        assert!(configured_noaa_wcs1(Some("1".into())).unwrap());
+        assert_eq!(
+            configured_noaa_wcs1(Some("true".into()))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput,
+        );
+    }
+
+    #[test]
+    fn noaa_wms_overlay_is_independently_opted_in() {
+        assert!(!configured_noaa_wms(None).unwrap());
+        assert!(configured_noaa_wms(Some("1".into())).unwrap());
+        assert_eq!(
+            configured_noaa_wms(Some("yes".into())).unwrap_err().kind(),
+            ErrorKind::InvalidInput,
+        );
+    }
+
+    #[test]
+    fn pinned_offline_pair_rejects_modified_bytes_and_unexpected_urls() {
+        assert!(verify_noaa_tiff_hash(
+            b"hello",
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        )
+        .is_ok());
+        assert_eq!(
+            verify_noaa_tiff_hash(
+                b"hellO",
+                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::InvalidData,
+        );
+        let transport = OfflineNoaaTransport {
+            bed: vec![1, 2].into_boxed_slice(),
+            geoid: vec![3].into_boxed_slice(),
+        };
+        assert_eq!(
+            transport.get_bounded(NOAA_BED_WCS_URL, 2).unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            transport.get_bounded(NOAA_GEOID_WCS_URL, 1).unwrap(),
+            vec![3]
+        );
+        assert!(matches!(
+            transport.get_bounded(NOAA_BED_WCS_URL, 1),
+            Err(NativeMapDataError::ResponseTooLarge { max_bytes: 1 }),
+        ));
+        assert!(matches!(
+            transport.get("https://example.test/wcs"),
+            Err(NativeMapDataError::OgcTransport(_)),
+        ));
+    }
+
+    #[test]
+    fn bathymetric_wcs_scene_uses_a_negative_elevation_palette() {
+        assert_eq!(terrain_elevation_range(false), (0.0, 2500.0));
+        assert_eq!(terrain_elevation_range(true), (-3600.0, -3000.0));
+    }
+
+    #[test]
+    fn bathymetric_camera_focus_tracks_known_and_missing_terrain() {
+        use olayer_core::terrain::{ElevationGrid, ElevationGridCrs};
+
+        let mut controller =
+            super::NativeController::new(50.05_f64.to_radians(), -24.95_f64.to_radians()).unwrap();
+        let grid = ElevationGrid::new(
+            ElevationGridCrs::Geographic,
+            [
+                -25.0_f64.to_radians(),
+                50.0_f64.to_radians(),
+                -24.9_f64.to_radians(),
+                50.1_f64.to_radians(),
+            ],
+            2,
+            2,
+            vec![-3446.0; 4].into_boxed_slice(),
+            None,
+        )
+        .unwrap();
+        controller
+            .terrain
+            .load_elevation_grid("etopo".to_owned(), grid);
+        focus_camera_on_terrain(&mut controller);
+        assert_eq!(controller.camera.center.height, -3446.0);
+        controller.camera.center.lon = -24.0_f64.to_radians();
+        focus_camera_on_terrain(&mut controller);
+        assert_eq!(controller.camera.center.height, -3446.0);
+    }
+
+    #[test]
+    fn hud_scroll_area_leaves_window_margin_and_handles_invalid_size() {
+        assert_eq!(hud_scroll_max_height(650.0), 578.0);
+        assert_eq!(hud_scroll_max_height(72.0), 1.0);
+        assert_eq!(hud_scroll_max_height(20.0), 1.0);
+        assert_eq!(hud_scroll_max_height(f32::NAN), 0.0);
     }
 }

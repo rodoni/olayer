@@ -13,6 +13,7 @@ import init, {
   WasmStyleRegistry,
 } from "../src";
 import type { AltitudeMode, InterpolatedTarget, TerrainRenderMode } from "../src";
+import { applyTerrainVisibility } from "./terrain_visibility";
 
 interface DemoLogger {
   info(message: string): void;
@@ -785,14 +786,7 @@ function updateMapLayers(): void {
   const vectorLayerInput = document.getElementById("vectorLayerInput") as HTMLInputElement;
   const vectorLayerName = vectorLayerInput ? vectorLayerInput.value.trim() : "topp:states";
 
-  const terrainCheckbox = document.getElementById("showTerrainCheckbox") as HTMLInputElement;
-  if (terrainLayer) {
-    terrainLayer.visible = controller.getViewMode() !== "2D" && (terrainCheckbox ? terrainCheckbox.checked : true);
-  }
-  const contourCheckbox = document.getElementById("showTerrainContoursCheckbox") as HTMLInputElement;
-  if (terrainContourLayer) {
-    terrainContourLayer.visible = controller.getViewMode() !== "2D" && (contourCheckbox ? contourCheckbox.checked : true);
-  }
+  syncTerrainLayerVisibility();
   updateTerrainControlsVisibility(controller.getViewMode());
 
   // Toggle DOM element visibility based on selections
@@ -887,6 +881,15 @@ function updateMapLayers(): void {
 
   // Trigger repaint
   controller.triggerActive();
+}
+
+function syncTerrainLayerVisibility(): void {
+  const terrainCheckbox = document.getElementById("showTerrainCheckbox") as HTMLInputElement | null;
+  const contourCheckbox = document.getElementById("showTerrainContoursCheckbox") as HTMLInputElement | null;
+  applyTerrainVisibility(
+    controller.getViewMode(), terrainLayer, terrainContourLayer,
+    terrainCheckbox?.checked ?? true, contourCheckbox?.checked ?? true,
+  );
 }
 
 // Startup execution after WASM loading
@@ -1256,6 +1259,7 @@ async function start() {
     Object.defineProperty(controller, "projection", { value: activeProjection, writable: false });
     gridLayer.updateProjection(activeProjection, viewMode);
     updateTerrainControlsVisibility(viewMode);
+    syncTerrainLayerVisibility();
     
     // Update camera controls panel visibility
     updateCameraControlsVisibility(viewMode);

@@ -148,8 +148,10 @@ export class OgcHttpClient {
     this.#maxResponseBytes = maxResponseBytes;
   }
 
-  public async fetchBytes(url: string, signal?: AbortSignal): Promise<Uint8Array> {
-    return retryTileRequest(() => this.#fetchOnce(url, signal), this.#maxRetries, signal);
+  public async fetchBytes(url: string, signal?: AbortSignal, maxBytes = this.#maxResponseBytes): Promise<Uint8Array> {
+    if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0) throw new RangeError("maxBytes must be a positive safe integer");
+    const limit = Math.min(this.#maxResponseBytes, maxBytes);
+    return retryTileRequest(() => this.#fetchOnce(url, signal, limit), this.#maxRetries, signal);
   }
 
   public async fetchWfs(url: string, signal?: AbortSignal): Promise<WfsFeatureCollection> {
@@ -178,7 +180,7 @@ export class OgcHttpClient {
     }
   }
 
-  async #fetchOnce(url: string, signal?: AbortSignal): Promise<Uint8Array> {
+  async #fetchOnce(url: string, signal: AbortSignal | undefined, maxBytes: number): Promise<Uint8Array> {
     throwIfAborted(signal);
     const controller = this.#timeoutMs === undefined ? undefined : new AbortController();
     const onAbort = (): void => controller?.abort();
@@ -191,9 +193,9 @@ export class OgcHttpClient {
       const response = await fetch(url, requestInit);
       if (!response.ok) throw new OgcHttpError(response.status, url);
       const contentLength = response.headers.get("content-length");
-      if (contentLength !== null && Number(contentLength) > this.#maxResponseBytes) {
+      if (contentLength !== null && Number(contentLength) > maxBytes) {
         void response.body?.cancel().catch(() => undefined);
-        throw new OgcResponseLimitError(this.#maxResponseBytes);
+        throw new OgcResponseLimitError(maxBytes);
       }
       if (response.body === null) return new Uint8Array();
       const reader = response.body.getReader();
@@ -205,8 +207,8 @@ export class OgcHttpClient {
           const next = await reader.read();
           throwIfAborted(requestSignal);
           if (next.done) break;
-          if (next.value.byteLength > this.#maxResponseBytes - total) {
-            throw new OgcResponseLimitError(this.#maxResponseBytes);
+          if (next.value.byteLength > maxBytes - total) {
+            throw new OgcResponseLimitError(maxBytes);
           }
           total += next.value.byteLength;
           chunks.push(next.value);

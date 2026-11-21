@@ -1,5 +1,5 @@
 {
-  "reference": "Analytical column-major OpenGL matrices, not captured SDK output. f=cot(pi/8)=1+sqrt(2); planar depth=-1/1000; 2.5D d=80000, near=800, far=800000; globe d=6378137+15000000, near=50000, far=40000000. Quarter-turn attitudes reduce to signed axis permutations. EPSG:3857 x=a*longitude, pole y uses the documented 85.05112878 degree clamp. Equatorial stereographic x=2*b*tan(delta_longitude/2), b=6356752.314245179. Tolerances accommodate f32 rotations and matrix arithmetic, not pixel-scale behavior changes.",
+  "reference": "Analytical column-major OpenGL matrices, not captured SDK output. f=cot(pi/8)=1+sqrt(2); planar depth=-1/1000; 2.5D d=80000, near=800, far=800000; polar globe d=b+15000000, b=6356752.314245179, near=50000, far=40000000. Quarter-turn attitudes reduce to signed axis permutations. EPSG:3857 x=a*longitude, pole y uses the documented 85.05112878 degree clamp. Equatorial stereographic x=2*b*tan(delta_longitude/2). Tolerances accommodate f32 rotations and matrix arithmetic, not pixel-scale behavior changes.",
   "matrix_absolute_tolerance": 0.000001,
   "matrix_relative_tolerance": 0.0000005,
   "projection_tolerance_meters": 0.00001,
@@ -31,13 +31,13 @@
     {
       "name": "globe-north-pole", "projection": "stereographic", "mode": "3d",
       "center": [90,-90,0], "attitude": [0,0,0], "zoom": 1, "aspect": 2, "width": 100000,
-      "matrix": [1.2071067811865475,0,0,0, 0,2.414213562373095,0,0, 0,0,-1.002503128911139,-1, 0,0,21331524.076345433,21378137],
+      "matrix": [1.2071067811865475,0,0,0, 0,2.414213562373095,0,0, 0,0,-1.002503128911139,-1, 0,0,21310085.861965448,21356752.31424518],
       "points": [{"lla": [90,90,0], "xy": [0,0]}]
     },
     {
       "name": "globe-south-pole", "projection": "stereographic", "mode": "3d",
       "center": [-90,-90,0], "attitude": [0,0,0], "zoom": 1, "aspect": 2, "width": 100000,
-      "matrix": [1.2071067811865475,0,0,0, 0,-2.414213562373095,0,0, 0,0,1.002503128911139,1, 0,0,21331524.076345433,21378137],
+      "matrix": [1.2071067811865475,0,0,0, 0,-2.414213562373095,0,0, 0,0,1.002503128911139,1, 0,0,21310085.861965448,21356752.31424518],
       "points": [{"lla": [-90,90,0], "xy": [0,0]}]
     },
     {

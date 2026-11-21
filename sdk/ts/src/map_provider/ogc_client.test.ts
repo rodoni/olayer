@@ -39,6 +39,24 @@ describe("OgcHttpClient", () => {
     expect(Array.from(bytes)).toEqual([1, 2, 3]);
   });
 
+  it("applies a stricter per-request byte limit while streaming", async () => {
+    let cancelled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([1, 2]));
+        controller.enqueue(new Uint8Array([3, 4]));
+      },
+      cancel() { cancelled = true; },
+    });
+    vi.stubGlobal("fetch", async () => new Response(stream));
+    const client = new OgcHttpClient({ maxRetries: 0, maxResponseBytes: 1024 });
+    await expect(client.fetchBytes("https://example.test/wcs", undefined, 3))
+      .rejects.toMatchObject({ maxBytes: 3 });
+    expect(cancelled).toBe(true);
+    await expect(client.fetchBytes("https://example.test/wcs", undefined, 0))
+      .rejects.toThrowError(RangeError);
+  });
+
   it("cancels oversized streams without buffering the rest", async () => {
     let cancelled = false;
     const stream = new ReadableStream<Uint8Array>({

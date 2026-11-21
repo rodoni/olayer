@@ -26,7 +26,10 @@ pub use errors::{
 pub use format::{CoverageSampleType, ImageFormat, VectorFormat};
 pub use request::{QueryParameter, UrlParts};
 pub use tile::{TileAddress, TileKey, TileMatrix};
-pub use wcs::{Coverage, WcsGetCoverageRequest, WcsRequestBuilder};
+pub use wcs::{
+    Coverage, Crs84LonLatBounds, Wcs1GetCoverageRequest, Wcs1RequestBuilder, WcsGetCoverageRequest,
+    WcsRequestBuilder,
+};
 pub use wfs::{
     Feature, FeatureCollection, WfsBboxAxisOrder, WfsGetFeatureRequest, WfsRequestBuilder,
 };

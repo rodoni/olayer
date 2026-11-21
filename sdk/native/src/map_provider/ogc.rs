@@ -1,6 +1,7 @@
 use super::NativeMapDataError;
 use olayer_map_core::{
-    WcsGetCoverageRequest, WfsGetFeatureRequest, WmsGetMapRequest, WmtsGetTileRequest,
+    Wcs1GetCoverageRequest, WcsGetCoverageRequest, WfsGetFeatureRequest, WmsGetMapRequest,
+    WmtsGetTileRequest,
 };
 use std::io::Read;
 use std::num::NonZeroUsize;
@@ -147,6 +148,20 @@ impl<T: OgcTransport> NativeOgcClient<T> {
         self.execute(request.url())
     }
 
+    /// Fetches a WCS 1.0.0 response, rejecting returned bodies above the
+    /// configured limit. Streaming allocation bounds require a transport
+    /// overriding `get_bounded`, such as `UreqTransport`. Requested dimensions,
+    /// extent and NoData do not establish the response's grid semantics.
+    ///
+    /// # Errors
+    /// Returns transport, body-read, allocation, or response-size errors.
+    pub fn fetch_wcs1(
+        &self,
+        request: &Wcs1GetCoverageRequest,
+    ) -> Result<Vec<u8>, NativeMapDataError> {
+        self.execute(request.url())
+    }
+
     fn execute(&self, url: String) -> Result<Vec<u8>, NativeMapDataError> {
         let bytes = self
             .transport
@@ -163,7 +178,10 @@ impl<T: OgcTransport> NativeOgcClient<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use olayer_map_core::{BoundingBox, CoordinateReferenceSystem, UrlParts, WmsRequestBuilder};
+    use olayer_map_core::{
+        BoundingBox, CoordinateReferenceSystem, Crs84LonLatBounds, UrlParts, Wcs1RequestBuilder,
+        WmsRequestBuilder,
+    };
 
     #[test]
     fn bounded_reader_accepts_exact_and_short_bodies() {
@@ -315,6 +333,36 @@ mod tests {
             .as_ref()
             .unwrap()
             .contains("REQUEST=GetMap"));
+    }
+
+    #[test]
+    fn wcs1_fetch_limits_returned_body_without_interpreting_response() {
+        let request = Wcs1RequestBuilder::new(UrlParts::new("https://example.test/wcs", ""), "z")
+            .bounds(Crs84LonLatBounds::new(-25.0, 50.0, -24.9, 50.1).unwrap())
+            .size(16, 16)
+            .get_coverage()
+            .unwrap();
+        let transport = FakeTransport {
+            response: vec![1, 2, 3],
+            requested_url: std::sync::Mutex::new(None),
+        };
+        let client = NativeOgcClient::new(transport, NonZeroUsize::new(8).unwrap());
+        assert_eq!(client.fetch_wcs1(&request).unwrap(), vec![1, 2, 3]);
+        let url = client.transport.requested_url.lock().unwrap();
+        let url = url.as_deref().unwrap();
+        assert!(url.contains("VERSION=1.0.0&COVERAGE=z&CRS=OGC%3ACRS84"));
+        assert!(!url.contains("COVERAGEID="));
+        let oversized = NativeOgcClient::new(
+            FakeTransport {
+                response: vec![0; 9],
+                requested_url: std::sync::Mutex::new(None),
+            },
+            NonZeroUsize::new(8).unwrap(),
+        );
+        assert!(matches!(
+            oversized.fetch_wcs1(&request),
+            Err(NativeMapDataError::ResponseTooLarge { max_bytes: 8 })
+        ));
     }
 
     #[test]

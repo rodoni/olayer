@@ -156,16 +156,25 @@ pub fn project_lla_to_screen(
         let y = xyz.y as f32;
         let z = xyz.z as f32;
 
-        // Horizon occlusion culling
-        let r_earth = 6378137.0f64;
+        // Cull points behind their local WGS84 geodetic tangent plane. A fixed
+        // equatorial-radius sphere incorrectly hides negative-height terrain
+        // even at the camera's own focal point at non-equatorial latitudes.
         let base_dist = 15000000.0f64;
-        let dist = r_earth + (base_dist / camera.zoom);
+        let camera_height = camera.center.height + base_dist / camera.zoom;
+        if !camera_height.is_finite() {
+            return None;
+        }
         let cam_xyz = olayer_core::geodesy::lla_to_ecef(
-            &LatLon::new(camera.center.lat, camera.center.lon, dist - r_earth),
+            &LatLon::new(camera.center.lat, camera.center.lon, camera_height),
             &olayer_core::geodesy::ellipsoid::Ellipsoid::wgs84(),
         );
-        let dot = cam_xyz.x * xyz.x + cam_xyz.y * xyz.y + cam_xyz.z * xyz.z;
-        if dot < r_earth * r_earth {
+        let (sin_lat, cos_lat) = lat.sin_cos();
+        let (sin_lon, cos_lon) = lon.sin_cos();
+        let outward = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
+        let dot = (cam_xyz.x - xyz.x) * outward[0]
+            + (cam_xyz.y - xyz.y) * outward[1]
+            + (cam_xyz.z - xyz.z) * outward[2];
+        if !dot.is_finite() || dot < 0.0 {
             return None;
         }
 

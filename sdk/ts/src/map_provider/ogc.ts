@@ -37,6 +37,28 @@ export interface WcsCoverageRequestOptions {
   readonly format?: string;
 }
 
+/** Explicit CRS84 degrees; names specify longitude/latitude rather than EPSG:4326 axis order. */
+export interface Crs84LonLatBounds {
+  readonly west: number;
+  readonly south: number;
+  readonly east: number;
+  readonly north: number;
+}
+
+export interface Wcs1CoverageRequestOptions {
+  readonly endpoint: string;
+  readonly coverageId: string;
+  readonly bounds: Crs84LonLatBounds;
+  readonly width: number;
+  readonly height: number;
+}
+
+const WCS1_RESERVED_KEYS: ReadonlySet<string> = new Set([
+  "service", "request", "version", "coverage", "coverageid", "crs", "response_crs",
+  "subsettingcrs", "subset", "size", "bbox", "width", "height", "resx", "resy",
+  "format", "interpolation",
+]);
+
 function encode(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
 }
@@ -141,5 +163,49 @@ export function buildWcsGetCoverageUrl(options: WcsCoverageRequestOptions): stri
     ["FORMAT", options.format ?? "image/tiff"],
     ["SIZE", `x(${options.width})`],
     ["SIZE", `y(${options.height})`],
+  ]);
+}
+
+/** Constructs an opt-in WCS 1.0 `GeoTIFF_Float` URL; does not decode its response.
+ * Returned grid dimensions, footprint, NoData, and vertical datum require independent validation.
+ *
+ * @param options - CRS84 west/south/east/north bounds and bounded requested grid size.
+ * @returns Encoded WCS 1.0 GetCoverage URL.
+ * @throws {TypeError} If endpoint, coverage ID or endpoint query is ambiguous.
+ * @throws {RangeError} If bounds or requested dimensions are invalid.
+ * @example
+ * ```ts
+ * buildWcs1GetCoverageUrl({ endpoint: "https://example.test/wcs", coverageId: "z",
+ *   bounds: { west: -25, south: 50, east: -24.9, north: 50.1 }, width: 16, height: 16 });
+ * ```
+ */
+export function buildWcs1GetCoverageUrl(options: Wcs1CoverageRequestOptions): string {
+  validateEndpoint(options.endpoint);
+  if (options.coverageId.trim().length === 0) throw new TypeError("WCS coverage ID is required");
+  const { west, south, east, north } = options.bounds;
+  if (![west, south, east, north].every(Number.isFinite)
+    || west < -180 || east > 180 || south < -90 || north > 90
+    || west >= east || south >= north) {
+    throw new RangeError("WCS1 bounds must be ordered CRS84 longitude/latitude degrees");
+  }
+  const { width, height } = options;
+  if (!Number.isInteger(width) || !Number.isInteger(height)
+    || width <= 0 || height <= 0 || width > 8192 || height > 8192 || width * height > 8_388_608) {
+    throw new RangeError("WCS1 requested grid exceeds bounded dimensions");
+  }
+  const base = options.endpoint.split("#", 1)[0] ?? "";
+  const questionIndex = base.indexOf("?");
+  const query = questionIndex < 0 ? "" : base.slice(questionIndex + 1);
+  if (query.includes(";") || query.split("&").some((entry) => {
+    const key = entry.split("=", 1)[0] ?? "";
+    return key.includes("%") || WCS1_RESERVED_KEYS.has(key.toLowerCase());
+  })) {
+    throw new TypeError("WCS1 endpoint contains conflicting or ambiguous query keys");
+  }
+  return queryUrl(options.endpoint, [
+    ["SERVICE", "WCS"], ["REQUEST", "GetCoverage"], ["VERSION", "1.0.0"],
+    ["COVERAGE", options.coverageId], ["CRS", "OGC:CRS84"],
+    ["BBOX", [west, south, east, north].join(",")],
+    ["WIDTH", String(width)], ["HEIGHT", String(height)], ["FORMAT", "GeoTIFF_Float"],
   ]);
 }

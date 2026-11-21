@@ -71,7 +71,7 @@ fn build_wms_mesh_for_wrapped_extent_with_elevation(
     patches
         .into_iter()
         .map(|patch| {
-            let mut vertices = build_mesh(patch.bounds, controller, options, |lat, lon| {
+            let mut vertices = build_mesh(patch.bounds, controller, options, 0.0, |lat, lon| {
                 let normalized_lon = wrap_longitude_radians(lon);
                 let key = (lat.to_bits(), normalized_lon.to_bits());
                 *samples
@@ -243,24 +243,55 @@ pub fn build_wms_mesh(
     controller: &NativeController,
     options: WmsMeshOptions,
 ) -> Result<Vec<RasterVertex>, WmsRenderError> {
-    build_mesh(bounds, controller, options, |lat, lon| {
-        controller
-            .terrain
-            .get_elevation_status(lat, lon)
-            .ok()?
-            .elevation_meters
-    })
+    build_wms_mesh_with_surface_offset(bounds, controller, options, 0.0)
+}
+
+/// Builds a WMS mesh with a bounded render-only terrain surface offset.
+///
+/// This offset biases imagery toward the viewer to reduce depth fighting. It
+/// does not change terrain samples, source heights, or the underlying grid.
+///
+/// # Errors
+/// Returns an error for an invalid bound, subdivision count, camera, terrain
+/// sample, or offset outside the finite `0..=10_000` metre contract.
+pub fn build_wms_mesh_with_surface_offset(
+    bounds: BoundingBox,
+    controller: &NativeController,
+    options: WmsMeshOptions,
+    terrain_surface_offset_meters: f64,
+) -> Result<Vec<RasterVertex>, WmsRenderError> {
+    build_mesh(
+        bounds,
+        controller,
+        options,
+        terrain_surface_offset_meters,
+        |lat, lon| {
+            controller
+                .terrain
+                .get_elevation_status(lat, lon)
+                .ok()?
+                .elevation_meters
+        },
+    )
 }
 
 fn build_mesh(
     bounds: BoundingBox,
     controller: &NativeController,
     options: WmsMeshOptions,
+    terrain_surface_offset_meters: f64,
     mut elevation: impl FnMut(f64, f64) -> Option<f64>,
 ) -> Result<Vec<RasterVertex>, WmsRenderError> {
     validate_bounds(bounds)?;
     if !(1..=64).contains(&options.subdivisions) {
         return Err(invalid("WMS subdivisions must be 1..=64"));
+    }
+    if !terrain_surface_offset_meters.is_finite()
+        || !(0.0..=10_000.0).contains(&terrain_surface_offset_meters)
+    {
+        return Err(invalid(
+            "WMS terrain surface offset must be finite and in 0..=10000 metres",
+        ));
     }
     if !matches!(controller.view_mode.as_str(), "2D" | "2.5D" | "3D") {
         return Err(invalid("unsupported WMS display dimension"));
@@ -305,15 +336,20 @@ fn build_mesh(
                 vertices.push(None);
                 continue;
             };
+            let surface_height = if controller.view_mode != "2D" && options.drape_terrain {
+                height + terrain_surface_offset_meters
+            } else {
+                height
+            };
             let position = if globe {
-                let ecef = lla_to_ecef(&LatLon::new(lat, lon, height), &ellipsoid);
+                let ecef = lla_to_ecef(&LatLon::new(lat, lon, surface_height), &ellipsoid);
                 [ecef.x, ecef.y, ecef.z]
             } else {
                 let (x, y) = controller
                     .projection
                     .project(&LatLon::new(lat, lon, 0.0))
                     .map_err(|_| invalid("WMS mesh projection failed"))?;
-                [x, y, height]
+                [x, y, surface_height]
             };
             if !position
                 .iter()
@@ -356,6 +392,7 @@ pub struct WgpuWmsImage {
     wrapped_extent: Option<WrappedWmsExtentDegrees>,
     patch_u_ranges: Option<Box<[[f64; 2]]>>,
     options: WmsMeshOptions,
+    terrain_surface_offset_meters: f64,
     bind_group: wgpu::BindGroup,
     vertex_buffer: wgpu::Buffer,
     vertex_count: u32,
@@ -453,12 +490,35 @@ impl WgpuWmsImage {
         controller: &NativeController,
         options: WmsMeshOptions,
     ) -> Result<Self, WmsRenderError> {
+        Self::new_with_surface_offset(device, queue, pipeline, image, controller, options, 0.0)
+    }
+
+    /// Creates an unwrapped WMS image with a bounded, render-only terrain
+    /// surface offset. The offset is not applied to the imagery or source data.
+    ///
+    /// # Errors
+    /// Returns an error if image dimensions, texture data, geometry or offset
+    /// validation fails.
+    pub fn new_with_surface_offset(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pipeline: &WgpuGpuPipeline,
+        image: &MapImage,
+        controller: &NativeController,
+        options: WmsMeshOptions,
+        terrain_surface_offset_meters: f64,
+    ) -> Result<Self, WmsRenderError> {
         if image.crs != image.bounds.crs {
             return Err(invalid("WMS image CRS differs from its bounds"));
         }
         let width = image.width.get();
         let height = image.height.get();
-        let vertices = build_wms_mesh(image.bounds, controller, options)?;
+        let vertices = build_wms_mesh_with_surface_offset(
+            image.bounds,
+            controller,
+            options,
+            terrain_surface_offset_meters,
+        )?;
         let (bind_group, vertex_buffer, vertex_count) = create_wms_gpu_resources(
             device,
             queue,
@@ -474,6 +534,7 @@ impl WgpuWmsImage {
             wrapped_extent: None,
             patch_u_ranges: None,
             options,
+            terrain_surface_offset_meters,
             bind_group,
             vertex_buffer,
             vertex_count,
@@ -554,6 +615,7 @@ impl WgpuWmsImage {
             wrapped_extent: Some(image.extent),
             patch_u_ranges: Some(image.patch_u_ranges.to_vec().into_boxed_slice()),
             options,
+            terrain_surface_offset_meters: 0.0,
             bind_group,
             vertex_buffer,
             vertex_count,
@@ -582,7 +644,23 @@ impl WgpuWmsImage {
         device: &wgpu::Device,
         controller: &NativeController,
     ) -> Result<(), WmsRenderError> {
+        self.rebuild_with_surface_offset(device, controller, self.terrain_surface_offset_meters)
+    }
+
+    /// Rebuilds an unwrapped or wrapped WMS image with an explicit render-only
+    /// terrain offset. Wrapped antimeridian atlases currently require zero bias.
+    pub fn rebuild_with_surface_offset(
+        &mut self,
+        device: &wgpu::Device,
+        controller: &NativeController,
+        terrain_surface_offset_meters: f64,
+    ) -> Result<(), WmsRenderError> {
         let vertices = if let Some(extent) = self.wrapped_extent {
+            if terrain_surface_offset_meters != 0.0 {
+                return Err(invalid(
+                    "surface offset is not supported for wrapped WMS atlases",
+                ));
+            }
             let patches = build_wms_mesh_for_wrapped_extent(extent, controller, self.options)?;
             let ranges = self
                 .patch_u_ranges
@@ -605,12 +683,18 @@ impl WgpuWmsImage {
             }
             vertices
         } else {
-            build_wms_mesh(self.bounds, controller, self.options)?
+            build_wms_mesh_with_surface_offset(
+                self.bounds,
+                controller,
+                self.options,
+                terrain_surface_offset_meters,
+            )?
         };
         self.vertex_buffer = Self::buffer(device, &vertices);
         self.vertex_count = u32::try_from(vertices.len())
             .map_err(|_| invalid("WMS mesh vertex count exceeds GPU draw limits"))?;
         self.two_d = controller.view_mode == "2D";
+        self.terrain_surface_offset_meters = terrain_surface_offset_meters;
         Ok(())
     }
 
@@ -998,6 +1082,14 @@ mod tests {
         controller.view_mode = "2.5D".into();
         let terrain = build_wms_mesh(image.bounds, &controller, options).unwrap();
         assert!((terrain[0].position[2] - 500.0).abs() < 0.1);
+        let lifted_options = WmsMeshOptions { ..options };
+        let lifted =
+            build_wms_mesh_with_surface_offset(image.bounds, &controller, lifted_options, 2.0)
+                .unwrap();
+        assert!(
+            (f64::from(lifted[0].position[2]) - f64::from(terrain[0].position[2]) - 2.0).abs()
+                < 0.01
+        );
         controller.view_mode = "3D".into();
         let globe = build_wms_mesh(image.bounds, &controller, options).unwrap();
         let expected = lla_to_ecef(
@@ -1008,6 +1100,20 @@ mod tests {
             .position
             .iter()
             .zip([expected.x, expected.y, expected.z])
+        {
+            assert!((f64::from(*actual) - expected).abs() < 0.5);
+        }
+        let globe_lifted =
+            build_wms_mesh_with_surface_offset(image.bounds, &controller, lifted_options, 2.0)
+                .unwrap();
+        let surface = lla_to_ecef(
+            &LatLon::new(1.0f64.to_radians(), -2.0f64.to_radians(), 502.0),
+            &Ellipsoid::wgs84(),
+        );
+        for (actual, expected) in globe_lifted[0]
+            .position
+            .iter()
+            .zip([surface.x, surface.y, surface.z])
         {
             assert!((f64::from(*actual) - expected).abs() < 0.5);
         }
@@ -1027,7 +1133,36 @@ mod tests {
         assert!(build_wms_mesh(bounds(), &controller, options)
             .unwrap()
             .is_empty());
-        assert!(build_mesh(bounds(), &controller, options, |_, _| Some(f64::NAN)).is_err());
+        assert!(build_mesh(bounds(), &controller, options, 0.0, |_, _| Some(f64::NAN)).is_err());
+    }
+
+    #[test]
+    fn terrain_surface_offset_is_bounded_finite_and_only_lifts_draped_meshes() {
+        let mut controller = controller();
+        controller.view_mode = "2.5D".into();
+        for invalid_offset in [-1.0, f64::NAN, f64::INFINITY, 10_001.0] {
+            assert!(build_wms_mesh_with_surface_offset(
+                bounds(),
+                &controller,
+                WmsMeshOptions::default(),
+                invalid_offset,
+            )
+            .is_err());
+        }
+        let overlay_offset = WmsMeshOptions {
+            drape_terrain: false,
+            ..Default::default()
+        };
+        let flat =
+            build_wms_mesh_with_surface_offset(bounds(), &controller, overlay_offset, 2.0).unwrap();
+        assert!(flat.iter().all(|vertex| vertex.position[2] == 0.0));
+        let draped = WmsMeshOptions {
+            drape_terrain: true,
+            ..Default::default()
+        };
+        let terrain =
+            build_wms_mesh_with_surface_offset(bounds(), &controller, draped, 2.0).unwrap();
+        assert!(terrain.iter().all(|vertex| vertex.position[2] > 0.0));
     }
 
     #[test]

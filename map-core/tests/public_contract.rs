@@ -1,7 +1,8 @@
 use olayer_map_core::{
-    BoundingBox, Capabilities, CoordinateReferenceSystem, QueryParameter, ServiceType, UrlParts,
-    WcsRequestBuilder, WfsBboxAxisOrder, WfsRequestBuilder, WmsRequestBuilder,
-    INVALID_CAPABILITIES, INVALID_WCS, INVALID_WFS,
+    BoundingBox, Capabilities, CoordinateReferenceSystem, Crs84LonLatBounds, QueryParameter,
+    ServiceType, UrlParts, Wcs1RequestBuilder, WcsRequestBuilder, WfsBboxAxisOrder,
+    WfsRequestBuilder, WmsRequestBuilder, INVALID_CAPABILITIES, INVALID_COVERAGE_DIMENSIONS,
+    INVALID_WCS, INVALID_WFS,
 };
 use std::num::NonZeroU32;
 
@@ -125,6 +126,117 @@ fn builders_reject_conflicting_coverage_crs_and_zero_feature_count() {
             assert_eq!(result.unwrap().count, Some(count));
         }
     }
+}
+
+#[test]
+fn wcs1_request_is_opt_in_and_uses_crs84_longitude_latitude_bounds() {
+    let geographic = CoordinateReferenceSystem::epsg(4326).unwrap();
+    let bounds = Crs84LonLatBounds::new(-25.0, 50.0, -24.9, 50.1).unwrap();
+    let endpoint = UrlParts::new("https://example.test/wcs?token=1#view", "");
+    let request = Wcs1RequestBuilder::new(endpoint.clone(), "z")
+        .bounds(bounds)
+        .size(16, 16)
+        .get_coverage()
+        .unwrap();
+    assert_eq!(
+        request.url(),
+        "https://example.test/wcs?token=1&SERVICE=WCS&REQUEST=GetCoverage&VERSION=1.0.0&COVERAGE=z&CRS=OGC%3ACRS84&BBOX=-25%2C50%2C-24.9%2C50.1&WIDTH=16&HEIGHT=16&FORMAT=GeoTIFF_Float#view"
+    );
+    let wcs2 = WcsRequestBuilder::new(endpoint, "z")
+        .crs(geographic)
+        .bounds(BoundingBox::new(-25.0, 50.0, -24.9, 50.1, geographic).unwrap())
+        .size(16, 16)
+        .get_coverage()
+        .unwrap();
+    assert!(wcs2.url().contains("VERSION=2.0.1&COVERAGEID=z"));
+    assert!(!wcs2.url().contains("GeoTIFF_Float"));
+}
+
+#[test]
+fn wcs1_rejects_invalid_geographic_extents_and_dimensions() {
+    let endpoint = UrlParts::new("https://example.test/wcs", "");
+    for (west, south, east, north) in [
+        (0.0, 0.0, 181.0, 1.0),
+        (0.0, 0.0, 1.0, 91.0),
+        (0.0, 0.0, f64::NAN, 1.0),
+    ] {
+        assert_eq!(
+            Crs84LonLatBounds::new(west, south, east, north)
+                .unwrap_err()
+                .code,
+            INVALID_WCS
+        );
+    }
+    let bounds = Crs84LonLatBounds::new(0.0, 0.0, 1.0, 1.0).unwrap();
+    assert_eq!(
+        Wcs1RequestBuilder::new(endpoint.clone(), "z")
+            .bounds(bounds)
+            .size(0, 16)
+            .get_coverage()
+            .unwrap_err()
+            .code,
+        INVALID_COVERAGE_DIMENSIONS
+    );
+    for (width, height) in [(8193, 1), (8192, 8192), (u32::MAX, 1)] {
+        assert_eq!(
+            Wcs1RequestBuilder::new(endpoint.clone(), "z")
+                .bounds(bounds)
+                .size(width, height)
+                .get_coverage()
+                .unwrap_err()
+                .code,
+            INVALID_COVERAGE_DIMENSIONS
+        );
+    }
+    assert!(Wcs1RequestBuilder::new(endpoint.clone(), "z")
+        .bounds(bounds)
+        .size(8192, 1024)
+        .get_coverage()
+        .is_ok());
+    for query in [
+        "version=2.0.1",
+        "REQUEST=DescribeCoverage",
+        "ser%76ice=WCS",
+        "COVERAGEID=other",
+        "SUBSET=x(0,1)",
+        "RESPONSE_CRS=EPSG:3857",
+        "RESX=2",
+        "RESY=2",
+        "token=1;VERSION=2.0.1",
+    ] {
+        assert_eq!(
+            Wcs1RequestBuilder::new(
+                UrlParts::new(format!("https://example.test/wcs?{query}"), ""),
+                "z"
+            )
+            .bounds(bounds)
+            .size(16, 16)
+            .get_coverage()
+            .unwrap_err()
+            .code,
+            INVALID_WCS
+        );
+    }
+    assert_eq!(
+        Wcs1RequestBuilder::new(endpoint, "")
+            .bounds(bounds)
+            .size(16, 16)
+            .get_coverage()
+            .unwrap_err()
+            .code,
+        INVALID_WCS
+    );
+    let request = Wcs1RequestBuilder::new(UrlParts::new("https://example.test/wcs", ""), "z")
+        .bounds(bounds)
+        .size(16, 16)
+        .get_coverage()
+        .unwrap();
+    assert_eq!(request.coverage_id(), "z");
+    assert_eq!(request.size(), (16, 16));
+    assert_eq!(request.bounds().west(), 0.0);
+    assert_eq!(request.bounds().south(), 0.0);
+    assert_eq!(request.bounds().east(), 1.0);
+    assert_eq!(request.bounds().north(), 1.0);
 }
 
 #[test]

@@ -181,6 +181,20 @@ export class OlayerController {
     this.triggerActive();
   }
 
+  /** Sets the 2.5D/3D camera's ellipsoidal focal height in metres.
+   * Use the terrain height at the current center for close-up bathymetry.
+   * @param heightMeters - Finite height representable by the GPU camera matrix.
+   * @throws {RangeError} If the height is nonfinite or exceeds f32 range.
+   */
+  public setCenterHeight(heightMeters: number): void {
+    if (this.destroyed) return;
+    if (!Number.isFinite(heightMeters) || Math.abs(heightMeters) > 3.4028234663852886e38) {
+      throw new RangeError("Camera focal height must be finite and fit f32");
+    }
+    this.centerHeight = heightMeters;
+    this.triggerActive();
+  }
+
   /**
    * Sets the zoom level.
    */
