@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
 // Build first via test:package. Only the tarball crosses into this consumer;
 // neither workspace aliases nor workspace node_modules participate in resolution.
 const sdkRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const temporaryRoot = await mkdtemp("/tmp/kilo/olayer-package-");
+const temporaryRoot = await mkdtemp(join(tmpdir(), "olayer-package-"));
 const run = (command, args, cwd = temporaryRoot) => execFileSync(command, args, {
   cwd,
   encoding: "utf8",
