@@ -41,8 +41,7 @@ pub fn generate_wind_barb(
 ) -> Result<WindBarbGeometry, WeatherError> {
     if origin.validate().is_err()
         || !speed_knots.is_finite()
-        || speed_knots < 0.0
-        || speed_knots > MAX_WIND_SPEED_KNOTS
+        || !(0.0..=MAX_WIND_SPEED_KNOTS).contains(&speed_knots)
         || !direction_rad.is_finite()
         || !staff_length_meters.is_finite()
         || staff_length_meters <= 0.0

@@ -2,7 +2,9 @@ use olayer_core::geodesy::LatLon;
 use olayer_core::projections::{
     LambertConformalConic, Projection, ProjectionError, Stereographic, WebMercator,
 };
-use olayer_map_core::{BoundingBox, CoordinateReferenceSystem, Crs84LonLatBounds, UrlParts};
+use olayer_map_core::{
+    BoundingBox, CoordinateReferenceSystem, Crs84LonLatBounds, ImageFormat, MapImage, UrlParts,
+};
 use olayer_native::map_provider::{
     ogc::{NativeOgcClient, OgcTransport, UreqTransport},
     sources::WmsMapSource,
@@ -54,6 +56,76 @@ fn configured_wmts_value(value: Option<String>, default: &str) -> String {
         .unwrap_or_else(|| default.to_owned())
 }
 
+fn configured_wmts_fixed_zoom(value: Option<std::ffi::OsString>) -> std::io::Result<Option<u32>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let zoom = raw
+        .to_str()
+        .and_then(|text| text.parse::<u32>().ok())
+        .filter(|zoom| *zoom <= 18)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "OLAYER_WMTS_FIXED_ZOOM must be an integer in 0..=18",
+            )
+        })?;
+    Ok(Some(zoom))
+}
+
+fn configured_profile_viewport_meters(
+    value: Option<std::ffi::OsString>,
+) -> std::io::Result<Option<f64>> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let meters = raw
+        .to_str()
+        .and_then(|text| text.parse::<f64>().ok())
+        .filter(|meters| meters.is_finite() && (5_000.0..=1_000_000.0).contains(meters))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "OLAYER_PROFILE_VIEWPORT_METERS must be finite and within 5000..=1000000",
+            )
+        })?;
+    Ok(Some(meters))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProfileWorkload {
+    Unspecified,
+    Pan,
+    Zoom,
+    Resize,
+}
+
+impl ProfileWorkload {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Pan => "pan",
+            Self::Zoom => "zoom",
+            Self::Resize => "resize",
+        }
+    }
+}
+
+fn configured_profile_workload(
+    value: Option<std::ffi::OsString>,
+) -> std::io::Result<ProfileWorkload> {
+    match value.as_deref().and_then(std::ffi::OsStr::to_str) {
+        None if value.is_none() => Ok(ProfileWorkload::Unspecified),
+        Some("pan") => Ok(ProfileWorkload::Pan),
+        Some("zoom") => Ok(ProfileWorkload::Zoom),
+        Some("resize") => Ok(ProfileWorkload::Resize),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_PROFILE_WORKLOAD must be pan, zoom or resize",
+        )),
+    }
+}
+
 fn has_wmts_overrides(url: Option<&str>, layer: Option<&str>) -> bool {
     matches!(
         (url, layer),
@@ -72,6 +144,22 @@ fn configured_projection_name(value: Option<String>) -> std::io::Result<String> 
     }
 }
 
+fn apply_view_attitude(controller: &mut NativeController, mode: &str) {
+    // Match the browser controller's default 2.5D oblique camera. Without a
+    // pitch the native perspective map looks top-down, like a flat 2D map.
+    match mode {
+        "2.5D" => {
+            controller.camera.pitch = 35.0_f64.to_radians();
+            controller.camera.roll = 0.0;
+        }
+        "3D" => {}
+        _ => {
+            controller.camera.pitch = 0.0;
+            controller.camera.roll = 0.0;
+        }
+    }
+}
+
 fn configured_noaa_wcs1(value: Option<std::ffi::OsString>) -> std::io::Result<bool> {
     match value {
         None => Ok(false),
@@ -83,6 +171,31 @@ fn configured_noaa_wcs1(value: Option<std::ffi::OsString>) -> std::io::Result<bo
     }
 }
 
+fn configured_noaa_wms_alpha(value: Option<std::ffi::OsString>) -> std::io::Result<u8> {
+    let Some(value) = value else {
+        return Ok(128);
+    };
+    let value = value.into_string().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_NOAA_WMS_OPACITY must be valid Unicode and a number from 0 to 1",
+        )
+    })?;
+    let opacity: f64 = value.parse().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_NOAA_WMS_OPACITY must be a number from 0 to 1",
+        )
+    })?;
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_NOAA_WMS_OPACITY must be a number from 0 to 1",
+        ));
+    }
+    Ok((opacity * 255.0).round() as u8)
+}
+
 fn configured_noaa_wms(value: Option<std::ffi::OsString>) -> std::io::Result<bool> {
     match value {
         None => Ok(false),
@@ -91,6 +204,74 @@ fn configured_noaa_wms(value: Option<std::ffi::OsString>) -> std::io::Result<boo
             std::io::ErrorKind::InvalidInput,
             "OLAYER_TERRAIN_NOAA_WMS must be 1 when set",
         )),
+    }
+}
+
+fn configured_noaa_wms_fixture(value: Option<std::ffi::OsString>) -> std::io::Result<bool> {
+    match value {
+        None => Ok(false),
+        Some(value) if value.to_str() == Some("1") => Ok(true),
+        Some(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "OLAYER_NOAA_WMS_FIXTURE must be 1 when set",
+        )),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FixtureView {
+    Combined,
+    TerrainOnly,
+    WmsOnly,
+}
+
+fn configured_fixture_view(
+    value: Option<std::ffi::OsString>,
+) -> std::io::Result<Option<FixtureView>> {
+    let view = match value.as_deref().and_then(std::ffi::OsStr::to_str) {
+        None if value.is_none() => return Ok(None),
+        Some("combined") => FixtureView::Combined,
+        Some("terrain") => FixtureView::TerrainOnly,
+        Some("wms") => FixtureView::WmsOnly,
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "OLAYER_NOAA_FIXTURE_VIEW must be combined, terrain or wms",
+            ));
+        }
+    };
+    Ok(Some(view))
+}
+
+fn apply_fixture_view(layers: &mut NativeLayerManager, view: FixtureView) {
+    layers.show_terrain_mesh = view != FixtureView::WmsOnly;
+    layers.show_terrain = view != FixtureView::TerrainOnly;
+}
+
+fn high_contrast_wms_image(bounds: BoundingBox) -> MapImage {
+    const SIDE: usize = 256;
+    let mut pixels = vec![0_u8; SIDE * SIDE * 4];
+    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        let (x, y) = (index % SIDE, index / SIDE);
+        let rgba = if (112..144).contains(&x) && (112..144).contains(&y) {
+            [0, 0, 0, 0]
+        } else {
+            match (x < SIDE / 2, y < SIDE / 2) {
+                (true, true) => [255, 0, 0, 255],
+                (false, true) => [0, 255, 0, 255],
+                (true, false) => [0, 0, 255, 255],
+                (false, false) => [255, 255, 0, 255],
+            }
+        };
+        pixel.copy_from_slice(&rgba);
+    }
+    MapImage {
+        pixels: pixels.into_boxed_slice(),
+        width: NonZeroU32::new(256).expect("fixed fixture side is nonzero"),
+        height: NonZeroU32::new(256).expect("fixed fixture side is nonzero"),
+        format: ImageFormat::Png,
+        crs: bounds.crs,
+        bounds,
     }
 }
 
@@ -233,6 +414,154 @@ fn request_visible_tiles(
     }
 }
 
+fn remaining_frame_delay(
+    frame_budget: std::time::Duration,
+    elapsed: std::time::Duration,
+) -> std::time::Duration {
+    frame_budget.saturating_sub(elapsed)
+}
+
+fn target_frame_budget(target_fps: u32, active: bool) -> std::time::Duration {
+    if target_fps == 0 {
+        return std::time::Duration::ZERO;
+    }
+    let period = std::time::Duration::from_secs_f64(1.0 / f64::from(target_fps));
+    // Windows timer wakeups often overshoot sub-20ms sleeps. Lead the active
+    // 60Hz deadline by 2ms to counter measured scheduler jitter.
+    if cfg!(windows) && active {
+        period.saturating_sub(std::time::Duration::from_millis(2))
+    } else {
+        period
+    }
+}
+
+fn frame_percentiles(
+    samples: &mut [std::time::Duration],
+) -> (std::time::Duration, std::time::Duration) {
+    samples.sort_unstable();
+    let count = samples.len();
+    (
+        samples[(count - 1) / 2],
+        samples[(count * 95).div_ceil(100) - 1],
+    )
+}
+
+fn perf_resize_slot(size: (u32, u32)) -> Option<usize> {
+    match size {
+        (1000, 650) => Some(0),
+        (1100, 700) => Some(1),
+        (1280, 720) => Some(2),
+        _ => None,
+    }
+}
+
+const MAX_PENDING_RESIZE_EVENTS: usize = 128;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingResize {
+    width: u32,
+    height: u32,
+    started: std::time::Instant,
+}
+
+fn drain_presented_resize_events(
+    pending: &mut std::collections::VecDeque<PendingResize>,
+    presented_size: (u32, u32),
+    completed: &mut Vec<PendingResize>,
+) {
+    completed.clear();
+    let queued = pending.len();
+    for _ in 0..queued {
+        let Some(resize) = pending.pop_front() else {
+            break;
+        };
+        if (resize.width, resize.height) == presented_size {
+            completed.push(resize);
+        } else {
+            pending.push_back(resize);
+        }
+    }
+}
+
+fn enqueue_resize_event(
+    pending: &mut std::collections::VecDeque<PendingResize>,
+    dropped_by_size: &mut [u64; 3],
+    resize: PendingResize,
+) -> Option<PendingResize> {
+    let dropped = if pending.len() == MAX_PENDING_RESIZE_EVENTS {
+        pending.pop_front()
+    } else {
+        None
+    };
+    if let Some(event) = dropped {
+        if let Some(slot) = perf_resize_slot((event.width, event.height)) {
+            dropped_by_size[slot] = dropped_by_size[slot].saturating_add(1);
+        }
+    }
+    pending.push_back(resize);
+    dropped
+}
+
+struct PresentIntervalCollector {
+    samples: Vec<std::time::Duration>,
+    last_present: Option<std::time::Instant>,
+    previous_active: Option<bool>,
+    previous_size: Option<(u32, u32)>,
+    window_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PresentIntervalReport {
+    window_id: u64,
+    active: bool,
+    size: (u32, u32),
+    p50: std::time::Duration,
+    p95: std::time::Duration,
+}
+
+impl PresentIntervalCollector {
+    fn new() -> Self {
+        Self {
+            samples: Vec::with_capacity(120),
+            last_present: None,
+            previous_active: None,
+            previous_size: None,
+            window_id: 0,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        now: std::time::Instant,
+        active: bool,
+        size: (u32, u32),
+    ) -> Option<PresentIntervalReport> {
+        if self.previous_active != Some(active) || self.previous_size != Some(size) {
+            self.samples.clear();
+            self.last_present = None;
+            self.previous_active = Some(active);
+            self.previous_size = Some(size);
+        }
+        if let Some(previous) = self.last_present {
+            self.samples.push(now.duration_since(previous));
+        }
+        self.last_present = Some(now);
+        if self.samples.len() < 120 {
+            return None;
+        }
+
+        let (p50, p95) = frame_percentiles(&mut self.samples);
+        self.window_id = self.window_id.saturating_add(1);
+        self.samples.clear();
+        Some(PresentIntervalReport {
+            window_id: self.window_id,
+            active,
+            size,
+            p50,
+            p95,
+        })
+    }
+}
+
 fn create_map_depth_view(device: &wgpu::Device, width: u32, height: u32) -> wgpu::TextureView {
     // A view retains its texture; clamp the initial allocation for zero-sized windows.
     device
@@ -307,6 +636,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "no compatible WGPU adapter found",
         )
     })?;
+    log::info!("Native WGPU adapter: {:?}", adapter.get_info());
 
     let (device, queue) = pollster::block_on(adapter.request_device(
         &wgpu::DeviceDescriptor {
@@ -349,8 +679,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("OLAYER_NOAA_OFFLINE_DIR requires OLAYER_TERRAIN_NOAA_WCS1=1".into());
     }
     let noaa_wms_enabled = configured_noaa_wms(std::env::var_os("OLAYER_TERRAIN_NOAA_WMS"))?;
+    let noaa_wms_alpha = configured_noaa_wms_alpha(std::env::var_os("OLAYER_NOAA_WMS_OPACITY"))?;
+    let noaa_wms_fixture =
+        configured_noaa_wms_fixture(std::env::var_os("OLAYER_NOAA_WMS_FIXTURE"))?;
+    let fixture_view = configured_fixture_view(std::env::var_os("OLAYER_NOAA_FIXTURE_VIEW"))?;
+    let profile_viewport_meters =
+        configured_profile_viewport_meters(std::env::var_os("OLAYER_PROFILE_VIEWPORT_METERS"))?;
     if noaa_wms_enabled && !noaa_wcs1 {
         return Err("OLAYER_TERRAIN_NOAA_WMS requires OLAYER_TERRAIN_NOAA_WCS1=1".into());
+    }
+    if noaa_wms_fixture && (!noaa_wms_enabled || noaa_offline_dir.is_none()) {
+        return Err("OLAYER_NOAA_WMS_FIXTURE=1 requires the NOAA WMS toggle and a verified OLAYER_NOAA_OFFLINE_DIR".into());
+    }
+    if fixture_view.is_some() && !noaa_wms_fixture {
+        return Err("OLAYER_NOAA_FIXTURE_VIEW requires OLAYER_NOAA_WMS_FIXTURE=1".into());
     }
     if noaa_wcs1 && std::env::var_os("OLAYER_TERRAIN_GEOTIFF").is_some() {
         return Err(
@@ -364,13 +706,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut controller = NativeController::new(sp_lat, sp_lon)?;
     controller.camera.aspect_ratio = f64::from(size.width) / f64::from(size.height);
-    controller.camera.viewport_base_meters = if noaa_wms_enabled {
-        50_000.0
-    } else {
-        1_000_000.0
-    };
+    controller.camera.viewport_base_meters =
+        profile_viewport_meters.unwrap_or(if noaa_wms_enabled {
+            50_000.0
+        } else {
+            1_000_000.0
+        });
 
     let mut layer_manager = NativeLayerManager::new();
+    if let Some(view) = fixture_view {
+        apply_fixture_view(&mut layer_manager, view);
+        log::info!("High-contrast WMS fixture view: {view:?}");
+    }
     let mut map_data_stack = NativeMapDataStack::new();
     let mut gpu_pipeline =
         WgpuGpuPipeline::with_depth(&device, config.format, Some(MAP_DEPTH_FORMAT));
@@ -457,6 +804,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut projection_name = configured_projection_name(std::env::var("OLAYER_VIEW_MODE").ok())?;
     if projection_name == "3D" {
         controller.view_mode = "3D".to_owned();
+        if noaa_wcs1 {
+            // The pinned NOAA demo contains only a small local footprint. The
+            // default camera zoom (1×) frames the whole globe, making that
+            // terrain patch effectively invisible in the initial 3D view.
+            controller.camera.zoom = 1000.0;
+        }
     } else if projection_name != "Stereographic" {
         let projection = projection_for_selection(&projection_name, controller.camera.center)?
             .ok_or_else(|| {
@@ -471,20 +824,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             "2D".to_owned()
         };
+        apply_view_attitude(&mut controller, &projection_name);
     }
+    log::info!(
+        "Native view={} pitch_deg={:.1} WMS alpha cap={} viewport_base_meters={}",
+        controller.view_mode,
+        controller.camera.pitch.to_degrees(),
+        noaa_wms_alpha,
+        controller.camera.viewport_base_meters
+    );
 
     let mut noaa_wms_gpu = if noaa_wms_enabled {
         let crs = CoordinateReferenceSystem::epsg(4326)?;
         let bounds = BoundingBox::new(-25.0, 49.99583333333334, -24.9, 50.10416666666667, crs)?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout(std::time::Duration::from_secs(30))
-            .redirects(0)
-            .build();
-        let client = NativeOgcClient::new(
-            UreqTransport::new(agent),
-            NonZeroUsize::new(16 * 1024 * 1024).expect("nonzero fixed WMS limit"),
-        );
-        let mut image = WmsMapSource::new(
+        let mut image = if noaa_wms_fixture {
+            log::info!("Using in-memory high-contrast WMS fixture (not NOAA imagery)");
+            high_contrast_wms_image(bounds)
+        } else {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(30))
+                .redirects(0)
+                .build();
+            let client = NativeOgcClient::new(
+                UreqTransport::new(agent),
+                NonZeroUsize::new(16 * 1024 * 1024).expect("nonzero fixed WMS limit"),
+            );
+            WmsMapSource::new(
             client,
             UrlParts::new(
                 "https://gis.ngdc.noaa.gov/arcgis/services/DEM_mosaics/DEM_all/ImageServer/WMSServer",
@@ -496,9 +861,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             NonZeroU32::new(256).expect("nonzero fixed WMS width"),
             NonZeroU32::new(256).expect("nonzero fixed WMS height"),
         )
-        .fetch()?;
+            .fetch()?
+        };
         for rgba in image.pixels.as_chunks_mut::<4>().0 {
-            rgba[3] = rgba[3].min(128);
+            rgba[3] = rgba[3].min(noaa_wms_alpha);
         }
         Some(WgpuWmsImage::new_with_surface_offset(
             &device,
@@ -541,8 +907,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let mut tile_zoom: u32 = 10;
-    let mut auto_zoom = true;
+    let fixed_zoom = configured_wmts_fixed_zoom(std::env::var_os("OLAYER_WMTS_FIXED_ZOOM"))?;
+    let mut tile_zoom: u32 = fixed_zoom.unwrap_or(10);
+    let mut auto_zoom = fixed_zoom.is_none();
     let mut auto_fetch_tiles = auto_connect_wmts;
     let mut terrain_exaggeration = 1.0f32;
     let mut terrain_render_mode = 0u32;
@@ -567,12 +934,76 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frame_count = 0;
     let mut last_fps_calculation = std::time::Instant::now();
     let mut calculated_fps = 0.0;
+    // Opt-in, bounded CPU-side present interval telemetry. This measures
+    // application pacing (including deliberate idle throttling), not GPU work.
+    // Collecting 120 samples supports the 5B-P per-run minimum without retaining
+    // unbounded timing history.
+    let profile_frames =
+        std::env::var_os("OLAYER_PROFILE_FRAMES").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let profile_workload =
+        configured_profile_workload(std::env::var_os("OLAYER_PROFILE_WORKLOAD"))?;
+    let mut present_intervals = PresentIntervalCollector::new();
+    let mut pending_resizes = std::collections::VecDeque::with_capacity(16);
+    let mut presented_resizes = Vec::with_capacity(16);
+    let mut resize_latency_samples: [Vec<std::time::Duration>; 3] =
+        std::array::from_fn(|_| Vec::with_capacity(10));
+    let mut resize_observation_counts = [0_u64; 3];
+    let mut dropped_resize_events = [0_u64; 3];
+    let mut completed_resize_batches = [0_u64; 3];
+    let mut has_presented_initial_frame = false;
+    if profile_frames {
+        log::info!(
+            "Native performance run pid={} workload={}",
+            std::process::id(),
+            profile_workload.label()
+        );
+    }
 
     // Hook loop
     event_loop.run(move |event, window_target| {
         match event {
             Event::AboutToWait => {
                 window.request_redraw();
+            }
+            Event::LoopExiting => {
+                if profile_frames && profile_workload == ProfileWorkload::Resize {
+                    for (slot, size) in [(0, (1000, 650)), (1, (1100, 700)), (2, (1280, 720))] {
+                        let samples = &mut resize_latency_samples[slot];
+                        if dropped_resize_events[slot] > 0 {
+                            log::warn!(
+                                "Native resize run incomplete pid={} workload={} size={}x{} observations={} complete_p95_batches={} dropped_events={} trailing_samples_not_included={}",
+                                std::process::id(),
+                                profile_workload.label(),
+                                size.0,
+                                size.1,
+                                resize_observation_counts[slot],
+                                completed_resize_batches[slot],
+                                dropped_resize_events[slot],
+                                samples.len()
+                            );
+                        } else if completed_resize_batches[slot] > 0 {
+                            log::info!(
+                                "Native resize run coverage pid={} workload={} size={}x{} observations={} complete_p95_batches={} trailing_samples_not_included={}",
+                                std::process::id(),
+                                profile_workload.label(),
+                                size.0,
+                                size.1,
+                                resize_observation_counts[slot],
+                                completed_resize_batches[slot],
+                                samples.len()
+                            );
+                        } else {
+                            log::warn!(
+                                "Native resize run incomplete pid={} workload={} size={}x{} observations={} (need at least one complete batch of 10)",
+                                std::process::id(),
+                                profile_workload.label(),
+                                size.0,
+                                size.1,
+                                resize_observation_counts[slot]
+                            );
+                        }
+                    }
+                }
             }
             Event::WindowEvent { event, .. } => {
                 let r = egui_state.on_window_event(&window, &event);
@@ -584,18 +1015,57 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     WindowEvent::CloseRequested => window_target.exit(),
                     WindowEvent::Resized(new_size) => {
                         if new_size.width > 0 && new_size.height > 0 {
+                            let resize_started = std::time::Instant::now();
                             config.width = new_size.width;
                             config.height = new_size.height;
                             surface.configure(&device, &config);
                             map_depth_view = create_map_depth_view(&device, config.width, config.height);
                             controller.camera.aspect_ratio =
                                 f64::from(new_size.width) / f64::from(new_size.height);
+                            log::info!(
+                                "Native resize client={}x{} surface={}x{} depth={}x{} aspect={:.4}",
+                                new_size.width,
+                                new_size.height,
+                                config.width,
+                                config.height,
+                                config.width,
+                                config.height,
+                                controller.camera.aspect_ratio
+                            );
                             gpu_pipeline.invalidate_terrain_cache();
+                            if has_presented_initial_frame {
+                                if let Some(dropped) = enqueue_resize_event(
+                                    &mut pending_resizes,
+                                    &mut dropped_resize_events,
+                                    PendingResize {
+                                        width: new_size.width,
+                                        height: new_size.height,
+                                        started: resize_started,
+                                    },
+                                ) {
+                                    log::warn!(
+                                        "Dropped pending resize measurement pid={} size={}x{} drops_for_size={}",
+                                        std::process::id(),
+                                        dropped.width,
+                                        dropped.height,
+                                        perf_resize_slot((dropped.width, dropped.height))
+                                            .map(|slot| dropped_resize_events[slot])
+                                            .unwrap_or(0)
+                                    );
+                                }
+                            } else if profile_frames {
+                                log::info!(
+                                    "Ignoring startup surface resize {}x{} before first present",
+                                    new_size.width,
+                                    new_size.height
+                                );
+                            }
                             controller.trigger_active();
                             window.request_redraw();
                         }
                     }
                     WindowEvent::RedrawRequested => {
+                        let frame_started = std::time::Instant::now();
                         let window_size = window.inner_size();
                         if window_size.width == 0 || window_size.height == 0 {
                             return;
@@ -730,6 +1200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                                     return;
                                                 }
                                             }
+                                            apply_view_attitude(&mut controller, &projection_name);
                                             gpu_pipeline.invalidate_terrain_cache();
                                             gpu_pipeline.rebuild_grid_buffers(&controller, &device, &queue);
                                             gpu_pipeline.rebuild_terrain_buffers(&controller, &device, &queue, terrain_exaggeration);
@@ -869,6 +1340,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                                             ui.separator();
                                             ui.label(format!("Memory Cache size: {} tiles", source.cache_size()));
+                                            let stats = source.cache_stats();
+                                            ui.label(format!(
+                                                "WMTS queued: {} | cache hits: {} | evictions: {}",
+                                                stats.queued_requests, stats.cache_hits, stats.evictions
+                                            ));
                                         }
                                     });
 
@@ -1134,6 +1610,109 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         // Submit
                         queue.submit(cmd_buffers.into_iter().chain(std::iter::once(encoder.finish())));
                         current_texture.present();
+                        has_presented_initial_frame = true;
+
+                        drain_presented_resize_events(
+                            &mut pending_resizes,
+                            (config.width, config.height),
+                            &mut presented_resizes,
+                        );
+                        for resize in presented_resizes.drain(..) {
+                            let (width, height) = (resize.width, resize.height);
+                            let latency = resize.started.elapsed();
+                            log::info!(
+                                "Native first presented frame after resize pid={} workload={} {}x{} latency_ms={:.2}",
+                                std::process::id(),
+                                profile_workload.label(),
+                                width,
+                                height,
+                                latency.as_secs_f64() * 1000.0
+                            );
+                            if profile_frames {
+                                if let Some(slot) = perf_resize_slot((width, height)) {
+                                    resize_observation_counts[slot] =
+                                        resize_observation_counts[slot].saturating_add(1);
+                                    log::info!(
+                                        "Native resize sample pid={} workload={} size={}x{} observation={} latency_ms={:.2}",
+                                        std::process::id(),
+                                        profile_workload.label(),
+                                        width,
+                                        height,
+                                        resize_observation_counts[slot],
+                                        latency.as_secs_f64() * 1000.0
+                                    );
+                                    let samples = &mut resize_latency_samples[slot];
+                                    samples.push(latency);
+                                    if samples.len() == 10 {
+                                        if dropped_resize_events[slot] == 0 {
+                                            let (p50, p95) = frame_percentiles(samples);
+                                            log::info!(
+                                                    "Native resize first-present distribution pid={} workload={} n=10 total={} drops=0 size={}x{} p50_ms={:.2} p95_ms={:.2}",
+                                                    std::process::id(),
+                                                    profile_workload.label(),
+                                                    resize_observation_counts[slot],
+                                                width,
+                                                height,
+                                                p50.as_secs_f64() * 1000.0,
+                                                p95.as_secs_f64() * 1000.0
+                                            );
+                                            completed_resize_batches[slot] =
+                                                completed_resize_batches[slot].saturating_add(1);
+                                        } else {
+                                            log::warn!(
+                                                "Native resize distribution incomplete pid={} workload={} size={}x{} observations={} dropped={}",
+                                                std::process::id(),
+                                                profile_workload.label(),
+                                                width,
+                                                height,
+                                                resize_observation_counts[slot],
+                                                dropped_resize_events[slot]
+                                            );
+                                        }
+                                        samples.clear();
+                                    }
+                                }
+                            }
+                        }
+
+                        if profile_frames {
+                            let now = std::time::Instant::now();
+                            let active = controller.check_active();
+                            if let Some(report) = present_intervals.observe(
+                                now,
+                                active,
+                                (config.width, config.height),
+                            ) {
+                                log::info!(
+                                                "Native present intervals pid={} workload={} window={} n=120 p50_ms={:.2} p95_ms={:.2} active={} size={}x{}",
+                                                std::process::id(),
+                                                profile_workload.label(),
+                                                report.window_id,
+                                    report.p50.as_secs_f64() * 1000.0,
+                                    report.p95.as_secs_f64() * 1000.0,
+                                    report.active,
+                                    report.size.0,
+                                    report.size.1
+                                );
+                                if let Some(source) = geoserver_source.as_ref() {
+                                    let stats = source.cache_stats();
+                                    log::info!(
+                                        "WMTS cache queued={} hits={} evictions={} cpu_tiles={} gpu_tiles={}",
+                                        stats.queued_requests,
+                                        stats.cache_hits,
+                                        stats.evictions,
+                                        source.cache_size(),
+                                        gpu_pipeline.loaded_gpu_tiles.len()
+                                    );
+                                    let terrain = gpu_pipeline.terrain_cache_stats();
+                                    log::info!(
+                                        "Terrain cache hits={} rebuilds={}",
+                                        terrain.hits,
+                                        terrain.rebuilds
+                                    );
+                                }
+                            }
+                        }
 
                         for id in &full_output.textures_delta.free {
                             egui_renderer.free_texture(id);
@@ -1141,8 +1720,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
                         // Loop scheduling for active (60 FPS) vs idle (15 FPS)
                         let target_fps = controller.get_target_fps();
-                        let frame_delay = std::time::Duration::from_millis(1000 / target_fps as u64);
-                        std::thread::sleep(frame_delay);
+                        let frame_budget =
+                            target_frame_budget(target_fps, controller.check_active());
+                        // Rendering already used some of this frame's budget.
+                        // Sleeping for the *entire* interval adds render time
+                        // to the target duration and cannot reach 60 FPS.
+                        std::thread::sleep(remaining_frame_delay(frame_budget, frame_started.elapsed()));
                         window.request_redraw();
                     }
                     WindowEvent::CursorMoved { position, .. } => {
@@ -1289,14 +1872,305 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use std::collections::HashSet;
     use std::io::{Cursor, ErrorKind};
+    use std::time::Duration;
 
+    use super::tiles;
     use super::{
-        configured_noaa_wcs1, configured_noaa_wms, configured_projection_name,
-        configured_wmts_value, focus_camera_on_terrain, has_wmts_overrides, hud_scroll_max_height,
-        read_bounded, request_visible_tiles, terrain_elevation_range, verify_noaa_tiff_hash,
-        OfflineNoaaTransport, NOAA_BED_WCS_URL, NOAA_GEOID_WCS_URL,
+        apply_fixture_view, apply_view_attitude, configured_fixture_view, configured_noaa_wcs1,
+        configured_noaa_wms, configured_noaa_wms_alpha, configured_noaa_wms_fixture,
+        configured_profile_viewport_meters, configured_profile_workload,
+        configured_projection_name, configured_wmts_fixed_zoom, configured_wmts_value,
+        drain_presented_resize_events, enqueue_resize_event, focus_camera_on_terrain,
+        frame_percentiles, has_wmts_overrides, high_contrast_wms_image, hud_scroll_max_height,
+        perf_resize_slot, read_bounded, remaining_frame_delay, request_visible_tiles,
+        target_frame_budget, terrain_elevation_range, verify_noaa_tiff_hash, FixtureView,
+        OfflineNoaaTransport, PendingResize, PresentIntervalCollector, ProfileWorkload,
+        MAX_PENDING_RESIZE_EVENTS, NOAA_BED_WCS_URL, NOAA_GEOID_WCS_URL,
     };
     use olayer_native::map_provider::{ogc::OgcTransport, NativeMapDataError};
+
+    #[test]
+    fn fixed_wms_fixture_has_distinct_geographic_quadrants_and_transparent_center() {
+        let crs = olayer_map_core::CoordinateReferenceSystem::epsg(4326).unwrap();
+        let bounds = olayer_map_core::BoundingBox::new(
+            -25.0,
+            49.99583333333334,
+            -24.9,
+            50.10416666666667,
+            crs,
+        )
+        .unwrap();
+        let image = high_contrast_wms_image(bounds);
+        assert_eq!(image.bounds, bounds);
+        assert_eq!((image.width.get(), image.height.get()), (256, 256));
+        assert_eq!(image.pixels.len(), 256 * 256 * 4);
+        let pixel = |x: usize, y: usize| &image.pixels[(y * 256 + x) * 4..][..4];
+        assert_eq!(pixel(0, 0), &[255, 0, 0, 255]);
+        assert_eq!(pixel(255, 0), &[0, 255, 0, 255]);
+        assert_eq!(pixel(0, 255), &[0, 0, 255, 255]);
+        assert_eq!(pixel(255, 255), &[255, 255, 0, 255]);
+        assert_eq!(pixel(127, 127), &[0, 0, 0, 0]);
+        assert_eq!(pixel(16, 16), &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn fixture_is_explicit_opt_in() {
+        assert!(!configured_noaa_wms_fixture(None).unwrap());
+        assert!(configured_noaa_wms_fixture(Some("1".into())).unwrap());
+        assert_eq!(
+            configured_noaa_wms_fixture(Some("0".into()))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn fixture_views_keep_terrain_and_wms_independent() {
+        assert_eq!(configured_fixture_view(None).unwrap(), None);
+        for (name, terrain, raster) in [
+            ("combined", true, true),
+            ("terrain", true, false),
+            ("wms", false, true),
+        ] {
+            let view = configured_fixture_view(Some(name.into())).unwrap().unwrap();
+            let mut layers = olayer_native::NativeLayerManager::new();
+            apply_fixture_view(&mut layers, view);
+            assert_eq!(
+                (layers.show_terrain_mesh, layers.show_terrain),
+                (terrain, raster)
+            );
+        }
+        assert_eq!(
+            configured_fixture_view(Some("combined".into())).unwrap(),
+            Some(FixtureView::Combined)
+        );
+        assert_eq!(
+            configured_fixture_view(Some("unknown".into()))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+    use olayer_native::NativeController;
+
+    #[test]
+    fn switching_to_25d_sets_oblique_camera_and_2d_resets_it() {
+        let mut controller = NativeController::new(0.0, 0.0).unwrap();
+        apply_view_attitude(&mut controller, "2.5D");
+        assert_eq!(controller.camera.pitch, 35.0_f64.to_radians());
+        assert_eq!(controller.camera.roll, 0.0);
+        apply_view_attitude(&mut controller, "2D");
+        assert_eq!(controller.camera.pitch, 0.0);
+        controller.camera.pitch = 0.1;
+        apply_view_attitude(&mut controller, "3D");
+        assert_eq!(controller.camera.pitch, 0.1);
+    }
+
+    #[test]
+    fn noaa_wms_opacity_is_opt_in_and_bounded() {
+        assert_eq!(configured_noaa_wms_alpha(None).unwrap(), 128);
+        assert_eq!(configured_noaa_wms_alpha(Some("0".into())).unwrap(), 0);
+        assert_eq!(configured_noaa_wms_alpha(Some("0.8".into())).unwrap(), 204);
+        assert_eq!(configured_noaa_wms_alpha(Some("1".into())).unwrap(), 255);
+        for invalid in ["-0.1", "1.1", "NaN", "inf", "abc"] {
+            assert_eq!(
+                configured_noaa_wms_alpha(Some(invalid.into()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let invalid_unicode = std::ffi::OsString::from_wide(&[0xd800]);
+            assert_eq!(
+                configured_noaa_wms_alpha(Some(invalid_unicode))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn frame_pacing_accounts_for_render_time_without_underflow() {
+        let budget = Duration::from_millis(16);
+        assert_eq!(
+            remaining_frame_delay(budget, Duration::from_millis(4)),
+            Duration::from_millis(12)
+        );
+        assert_eq!(
+            remaining_frame_delay(budget, Duration::from_millis(20)),
+            Duration::ZERO
+        );
+    }
+
+    #[test]
+    fn active_budget_reserves_windows_timer_jitter_without_changing_idle_target() {
+        let active = target_frame_budget(60, true);
+        let idle = target_frame_budget(15, false);
+        assert!(active > Duration::from_millis(14));
+        assert!(active < Duration::from_millis(15));
+        assert!(idle > Duration::from_millis(66));
+        assert!(idle < Duration::from_millis(67));
+        assert_eq!(target_frame_budget(0, true), Duration::ZERO);
+    }
+
+    #[test]
+    fn frame_percentiles_use_sorted_nearest_rank() {
+        let mut samples: Vec<_> = (1..=120).rev().map(Duration::from_millis).collect();
+        assert_eq!(
+            frame_percentiles(&mut samples),
+            (Duration::from_millis(60), Duration::from_millis(114))
+        );
+        let sixty_fps_budget = Duration::from_secs_f64(1.0 / 60.0);
+        assert!(sixty_fps_budget > Duration::from_millis(16));
+        assert!(sixty_fps_budget < Duration::from_millis(17));
+        assert_eq!(perf_resize_slot((1000, 650)), Some(0));
+        assert_eq!(perf_resize_slot((1100, 700)), Some(1));
+        assert_eq!(perf_resize_slot((1280, 720)), Some(2));
+        assert_eq!(perf_resize_slot((1920, 1080)), None);
+    }
+
+    #[test]
+    fn profile_workload_label_is_bounded_to_acceptance_scenarios() {
+        assert_eq!(
+            configured_profile_workload(None).unwrap(),
+            ProfileWorkload::Unspecified
+        );
+        assert_eq!(
+            configured_profile_workload(Some("pan".into())).unwrap(),
+            ProfileWorkload::Pan
+        );
+        assert_eq!(
+            configured_profile_workload(Some("zoom".into())).unwrap(),
+            ProfileWorkload::Zoom
+        );
+        assert_eq!(
+            configured_profile_workload(Some("resize".into())).unwrap(),
+            ProfileWorkload::Resize
+        );
+        assert_eq!(
+            configured_profile_workload(Some("other".into()))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn present_interval_windows_never_mix_activity_or_resolutions() {
+        let mut collector = PresentIntervalCollector::new();
+        let start = std::time::Instant::now();
+        let mut report = None;
+        for frame in 0..=120 {
+            report =
+                collector.observe(start + Duration::from_millis(frame * 16), true, (1280, 720));
+        }
+        let first = report.unwrap();
+        assert_eq!(first.window_id, 1);
+        assert_eq!(first.size, (1280, 720));
+        assert!(first.active);
+        assert_eq!(first.p95, Duration::from_millis(16));
+
+        for frame in 0..120 {
+            assert!(collector
+                .observe(
+                    start + Duration::from_millis(2_000 + frame * 20),
+                    true,
+                    (1000, 650),
+                )
+                .is_none());
+        }
+        let resized = collector
+            .observe(start + Duration::from_millis(4_400), true, (1000, 650))
+            .unwrap();
+        assert_eq!(resized.window_id, 2);
+        assert_eq!(resized.size, (1000, 650));
+        assert_eq!(resized.p95, Duration::from_millis(20));
+
+        assert!(collector
+            .observe(start + Duration::from_millis(5_000), false, (1000, 650))
+            .is_none());
+        for frame in 1..=120 {
+            report = collector.observe(
+                start + Duration::from_millis(5_000 + frame * 66),
+                false,
+                (1000, 650),
+            );
+        }
+        let idle = report.unwrap();
+        assert_eq!(idle.window_id, 3);
+        assert!(!idle.active);
+        assert_eq!(idle.size, (1000, 650));
+        assert_eq!(idle.p95, Duration::from_millis(66));
+    }
+
+    #[test]
+    fn resize_samples_wait_for_a_presented_matching_size_without_overwriting_events() {
+        let start = std::time::Instant::now();
+        let mut pending = std::collections::VecDeque::from([
+            PendingResize {
+                width: 1000,
+                height: 650,
+                started: start,
+            },
+            PendingResize {
+                width: 1100,
+                height: 700,
+                started: start + Duration::from_millis(2),
+            },
+            PendingResize {
+                width: 1000,
+                height: 650,
+                started: start + Duration::from_millis(4),
+            },
+        ]);
+        let mut completed = Vec::with_capacity(3);
+        drain_presented_resize_events(&mut pending, (1100, 700), &mut completed);
+        assert_eq!(completed.len(), 1);
+        assert_eq!((completed[0].width, completed[0].height), (1100, 700));
+        assert_eq!(pending.len(), 2);
+        drain_presented_resize_events(&mut pending, (1000, 650), &mut completed);
+        assert_eq!(completed.len(), 2);
+        assert!(completed
+            .iter()
+            .all(|sample| (sample.width, sample.height) == (1000, 650)));
+        assert!(pending.is_empty());
+    }
+
+    #[test]
+    fn resize_queue_overflow_is_visible_for_the_dropped_target_size() {
+        let start = std::time::Instant::now();
+        let mut pending = std::collections::VecDeque::with_capacity(16);
+        let mut dropped_by_size = [0_u64; 3];
+        for index in 0..MAX_PENDING_RESIZE_EVENTS {
+            assert!(enqueue_resize_event(
+                &mut pending,
+                &mut dropped_by_size,
+                PendingResize {
+                    width: 1000,
+                    height: 650,
+                    started: start + Duration::from_millis(index as u64),
+                }
+            )
+            .is_none());
+        }
+        let dropped = enqueue_resize_event(
+            &mut pending,
+            &mut dropped_by_size,
+            PendingResize {
+                width: 1100,
+                height: 700,
+                started: start + Duration::from_secs(1),
+            },
+        );
+        assert_eq!(pending.len(), MAX_PENDING_RESIZE_EVENTS);
+        assert_eq!(dropped.unwrap().width, 1000);
+        assert_eq!(dropped_by_size, [1, 0, 0]);
+    }
 
     #[test]
     fn bounded_geotiff_read_accepts_limit() {
@@ -1344,6 +2218,79 @@ mod tests {
         request_visible_tiles(&keys, |x, y, z| received.push((x, y, z)));
         received.sort_unstable();
         assert_eq!(received, [(93, 147, 8), (94, 147, 8)]);
+    }
+
+    #[test]
+    fn fixed_sao_paulo_wmts_viewport_selects_cacheable_tiles() {
+        let mut controller =
+            NativeController::new((-23.62_f64).to_radians(), (-46.65_f64).to_radians()).unwrap();
+        controller.camera.viewport_base_meters = 1_000_000.0;
+        controller.camera.pitch = 35.0_f64.to_radians();
+        controller.view_mode = "2.5D".into();
+        controller.camera.aspect_ratio = 1280.0 / 720.0;
+        let keys = tiles::compute_visible_tile_keys(&controller, 4);
+        assert_eq!(
+            keys,
+            HashSet::from([
+                "4/5/8".to_owned(),
+                "4/5/9".to_owned(),
+                "4/6/8".to_owned(),
+                "4/6/9".to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn noaa_performance_fixture_wmts_tile_count_by_zoom() {
+        let mut controller =
+            NativeController::new(50.05_f64.to_radians(), (-24.95_f64).to_radians()).unwrap();
+        controller.view_mode = "2.5D".into();
+        controller.camera.aspect_ratio = 1280.0 / 720.0;
+        controller.camera.pitch = 35.0_f64.to_radians();
+        controller.camera.viewport_base_meters =
+            configured_profile_viewport_meters(Some("30000".into()))
+                .unwrap()
+                .unwrap();
+        let keys = tiles::compute_visible_tile_keys(&controller, 10);
+        assert_eq!(
+            keys,
+            HashSet::from([
+                "10/440/346".to_owned(),
+                "10/440/347".to_owned(),
+                "10/441/346".to_owned(),
+                "10/441/347".to_owned(),
+            ])
+        );
+        assert_eq!(configured_profile_viewport_meters(None).unwrap(), None);
+        for invalid in ["NaN", "4999", "1000001", "abc"] {
+            assert_eq!(
+                configured_profile_viewport_meters(Some(invalid.into()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_wmts_zoom_is_opt_in_and_bounded() {
+        assert_eq!(configured_wmts_fixed_zoom(None).unwrap(), None);
+        assert_eq!(
+            configured_wmts_fixed_zoom(Some("4".into())).unwrap(),
+            Some(4)
+        );
+        assert_eq!(
+            configured_wmts_fixed_zoom(Some("18".into())).unwrap(),
+            Some(18)
+        );
+        for raw in ["-1", "19", "abc", "1.5"] {
+            assert_eq!(
+                configured_wmts_fixed_zoom(Some(raw.into()))
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

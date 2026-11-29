@@ -272,6 +272,8 @@ pub struct WgpuGpuPipeline {
 
     // Raster Rendering Resources
     pub raster_pipeline: wgpu::RenderPipeline,
+    pub(super) raster_wms_opaque_pipeline: wgpu::RenderPipeline,
+    pub(super) raster_translucent_pipeline: wgpu::RenderPipeline,
     pub(super) raster_2d_pipeline: wgpu::RenderPipeline,
     pub raster_bind_group_layout: wgpu::BindGroupLayout,
     pub raster_sampler: wgpu::Sampler,
@@ -282,10 +284,19 @@ pub struct WgpuGpuPipeline {
     pub terrain_vertices_len: usize,
     pub terrain_style_buffer: wgpu::Buffer,
     terrain_cache_key: Option<TerrainCacheKey>,
+    terrain_cache_stats: TerrainCacheStats,
     terrain_lod_options: Option<TerrainLodOptions>,
     terrain_lod_report: Option<TerrainLodReport>,
     terrain_cpu_vertices: Vec<TerrainVertex>,
     terrain_footprint: Option<TerrainMeshFootprint>,
+}
+
+/// Cumulative terrain mesh-cache events since pipeline construction.
+/// Counters saturate at `u64::MAX` and are not reset by invalidation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TerrainCacheStats {
+    pub hits: u64,
+    pub rebuilds: u64,
 }
 
 impl WgpuGpuPipeline {
@@ -488,6 +499,20 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if (color.a == 0.0) { discard; }
     return color;
 }
+
+@fragment
+fn fs_opaque(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(t_diffuse, s_diffuse, in.tex_coords);
+    if (color.a < 1.0) { discard; }
+    return color;
+}
+
+@fragment
+fn fs_translucent(in: VertexOutput) -> @location(0) vec4<f32> {
+    let color = textureSample(t_diffuse, s_diffuse, in.tex_coords);
+    if (color.a <= 0.0 || color.a >= 1.0) { discard; }
+    return color;
+}
             "
                 .into(),
             ),
@@ -586,6 +611,26 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             multiview: None,
         };
         let raster_pipeline = device.create_render_pipeline(&raster_descriptor);
+        raster_descriptor
+            .fragment
+            .as_mut()
+            .expect("raster fragment state")
+            .entry_point = "fs_opaque";
+        let raster_wms_opaque_pipeline = device.create_render_pipeline(&raster_descriptor);
+        raster_descriptor
+            .fragment
+            .as_mut()
+            .expect("raster fragment state")
+            .entry_point = "fs_translucent";
+        if let Some(state) = raster_descriptor.depth_stencil.as_mut() {
+            state.depth_write_enabled = false;
+        }
+        let raster_translucent_pipeline = device.create_render_pipeline(&raster_descriptor);
+        raster_descriptor
+            .fragment
+            .as_mut()
+            .expect("raster fragment state")
+            .entry_point = "fs_main";
         raster_descriptor.depth_stencil = depth_state().map(|mut state| {
             state.depth_write_enabled = false;
             state.depth_compare = wgpu::CompareFunction::Always;
@@ -763,6 +808,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             grid_vertex_buffer: None,
             grid_vertices_len: 0,
             raster_pipeline,
+            raster_wms_opaque_pipeline,
+            raster_translucent_pipeline,
             raster_2d_pipeline,
             raster_bind_group_layout,
             raster_sampler,
@@ -773,6 +820,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
             terrain_vertices_len: 0,
             terrain_style_buffer,
             terrain_cache_key: None,
+            terrain_cache_stats: TerrainCacheStats::default(),
             terrain_lod_options: None,
             terrain_lod_report: None,
             terrain_cpu_vertices: Vec::new(),
@@ -1448,8 +1496,10 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         self.two_d = controller.view_mode == "2D";
         let key = TerrainCacheKey::new(controller, exaggeration, self.terrain_lod_options);
         if self.terrain_cache_key.as_ref() == Some(&key) {
+            self.terrain_cache_stats.hits = self.terrain_cache_stats.hits.saturating_add(1);
             return;
         }
+        self.terrain_cache_stats.rebuilds = self.terrain_cache_stats.rebuilds.saturating_add(1);
         let (vertices, lod_report) = match self.terrain_lod_options {
             Some(options) => {
                 match Self::generate_terrain_vertices_with_lod(controller, exaggeration, options) {
@@ -1511,6 +1561,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     pub fn invalidate_terrain_cache(&mut self) {
         self.terrain_cache_key = None;
+    }
+
+    /// Snapshot of successful cache-key matches and requested mesh rebuilds.
+    pub fn terrain_cache_stats(&self) -> TerrainCacheStats {
+        self.terrain_cache_stats
     }
 
     pub fn set_terrain_style(&self, queue: &wgpu::Queue, style: &TerrainStyle) {
@@ -2323,6 +2378,99 @@ mod tests {
         assert!(validate_raster_tile_upload(&rgba[..rgba.len() - 1], 0, 0, 0).is_err());
         assert!(validate_raster_tile_upload(&rgba, 1, 0, 0).is_err());
         assert!(validate_raster_tile_upload(&rgba, 0, 0, 32).is_err());
+    }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter; run explicitly with --ignored"]
+    fn raster_upload_caps_gpu_cache_at_128_and_evicts_oldest_tile() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                })
+                .await
+                .expect("headless WGPU adapter");
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default(), None)
+                .await
+                .expect("headless WGPU device");
+            let mut pipeline = WgpuGpuPipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let mut controller = NativeController::new(0.0, 0.0).expect("valid controller");
+            controller.view_mode = "3D".to_string();
+            let rgba = vec![255; RASTER_TILE_BYTES];
+
+            for index in 0..129_u32 {
+                let key = format!("tile-{index}");
+                pipeline
+                    .upload_raster_tile(RasterTileUpload {
+                        device: &device,
+                        queue: &queue,
+                        key: &key,
+                        pixels: &rgba,
+                        x: 120 + index % 16,
+                        y: 120 + index / 16,
+                        z: 8,
+                        controller: &controller,
+                    })
+                    .expect("valid 256x256 tile upload");
+
+                assert_eq!(
+                    pipeline.loaded_gpu_tiles.len(),
+                    (index + 1).min(128) as usize
+                );
+                if index == 127 {
+                    assert!(pipeline.has_raster_tile("tile-0"));
+                }
+            }
+
+            assert_eq!(pipeline.loaded_gpu_tiles.len(), 128);
+            assert!(
+                !pipeline.has_raster_tile("tile-0"),
+                "oldest tile must be evicted"
+            );
+            for index in 1..129 {
+                assert!(pipeline.has_raster_tile(&format!("tile-{index}")));
+            }
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter; run explicitly with --ignored"]
+    fn terrain_mesh_cache_counts_stable_hits_and_invalidated_rebuilds() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .expect("headless WGPU adapter");
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default(), None)
+                .await
+                .expect("headless WGPU device");
+            let mut pipeline = WgpuGpuPipeline::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            let controller = NativeController::new(0.0, 0.0).unwrap();
+            pipeline.rebuild_terrain_buffers(&controller, &device, &queue, 1.0);
+            pipeline.rebuild_terrain_buffers(&controller, &device, &queue, 1.0);
+            assert_eq!(
+                pipeline.terrain_cache_stats(),
+                TerrainCacheStats {
+                    hits: 1,
+                    rebuilds: 1
+                }
+            );
+            pipeline.invalidate_terrain_cache();
+            pipeline.rebuild_terrain_buffers(&controller, &device, &queue, 1.0);
+            assert_eq!(
+                pipeline.terrain_cache_stats(),
+                TerrainCacheStats {
+                    hits: 1,
+                    rebuilds: 2
+                }
+            );
+        });
     }
 
     #[test]

@@ -362,6 +362,127 @@ fn terrain_and_imagery_occlude_wfs_in_shared_depth() {
                 );
                 raster.rebuild_terrain_buffers(&controller, &device, &queue, 1.0);
             }
+            if mode == "2.5D" {
+                // A translucent image in front of a later depth-tested feature
+                // must not write a depth value that hides the feature entirely.
+                let feature_height = -1_000.0;
+                let data = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","geometry":{"type":"Point","coordinates":[0,0,feature_height]},"properties":{}}]});
+                let features = WgpuWfsFeatures::new(
+                    &device,
+                    decode_wfs_feature_collection(data.to_string().as_bytes(), crs).unwrap(),
+                    &controller,
+                    WfsMeshOptions {
+                        point_radius: scene["pointRadius"].as_f64().unwrap(),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let image = MapImage {
+                    pixels: vec![0, 0, 255, 128].into_boxed_slice(),
+                    width: NonZeroU32::new(1).unwrap(),
+                    height: NonZeroU32::new(1).unwrap(),
+                    format: ImageFormat::Png,
+                    crs,
+                    bounds,
+                };
+                let image = WgpuWmsImage::new(
+                    &device,
+                    &queue,
+                    &raster,
+                    &image,
+                    &controller,
+                    WmsMeshOptions::default(),
+                )
+                .unwrap();
+                assert!(red_near(
+                    &frame(
+                        &device,
+                        &queue,
+                        &raster,
+                        &features,
+                        &lines,
+                        None,
+                        (false, false)
+                    ),
+                    &matrix,
+                    mode,
+                    feature_height
+                ));
+                assert!(
+                    red_near(
+                        &frame(
+                            &device,
+                            &queue,
+                            &raster,
+                            &features,
+                            &lines,
+                            Some(&image),
+                            (false, false)
+                        ),
+                        &matrix,
+                        mode,
+                        feature_height
+                    ),
+                    "partial alpha WMS should not mask a later feature behind it"
+                );
+                let ordered_pixels = frame(
+                    &device,
+                    &queue,
+                    &raster,
+                    &features,
+                    &lines,
+                    Some(&image),
+                    (false, true),
+                );
+                assert!(
+                    ordered_pixels.chunks_exact(4).any(|rgba| {
+                        rgba[0] > 60 && rgba[0] < 240 && rgba[1] < 40 && rgba[2] > 60
+                    }),
+                    "opaque WFS drawn before translucent WMS must retain blended red/blue color"
+                );
+                for (min_x, max_x, should_show_red) in [
+                    (-1.0, 3.0, false), // Center of four opaque texels.
+                    (-2.0, 2.0, true),  // Filtered partial-alpha boundary.
+                    (-3.0, 1.0, true),  // Center of four transparent texels.
+                ] {
+                    let image = MapImage {
+                        pixels: [[0, 0, 255, 255]; 4]
+                            .into_iter()
+                            .chain([[0, 0, 255, 0]; 4])
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .into_boxed_slice(),
+                        width: NonZeroU32::new(8).unwrap(),
+                        height: NonZeroU32::new(1).unwrap(),
+                        format: ImageFormat::Png,
+                        crs,
+                        bounds: BoundingBox::new(min_x, -2.0, max_x, 2.0, crs).unwrap(),
+                    };
+                    let image = WgpuWmsImage::new(
+                        &device,
+                        &queue,
+                        &raster,
+                        &image,
+                        &controller,
+                        WmsMeshOptions::default(),
+                    )
+                    .unwrap();
+                    let pixels = frame(
+                        &device,
+                        &queue,
+                        &raster,
+                        &features,
+                        &lines,
+                        Some(&image),
+                        (false, false),
+                    );
+                    assert_eq!(
+                        red_near(&pixels, &matrix, mode, feature_height),
+                        should_show_red,
+                        "filtered mixed-alpha WMS at longitude bounds {min_x}..{max_x}"
+                    );
+                }
+            }
         }
     });
 }

@@ -218,7 +218,11 @@ fn clipped_triangle(triangle: [ClipVertex; 3], output: &mut Vec<RasterVertex>) {
 
 pub(super) fn globe_eye(controller: &NativeController) -> [f64; 3] {
     let camera = &controller.camera;
-    let mut eye = [0.0, 0.0, A + 15_000_000.0 / camera.zoom];
+    let altitude = 15_000_000.0 / camera.zoom;
+    // The view matrix positions the camera at the focal ECEF point plus the
+    // inverse-oriented altitude vector. Rotating a full earth-radius vector
+    // here would incorrectly shift the horizon when pitch/roll are nonzero.
+    let mut eye_offset = [0.0, 0.0, altitude];
     for (axis, angle) in [
         (1, -camera.roll),
         (0, -camera.pitch),
@@ -228,11 +232,16 @@ pub(super) fn globe_eye(controller: &NativeController) -> [f64; 3] {
     ] {
         let a = (axis + 1) % 3;
         let b = (axis + 2) % 3;
-        let (x, y) = (eye[a], eye[b]);
-        eye[a] = angle.cos() * x - angle.sin() * y;
-        eye[b] = angle.sin() * x + angle.cos() * y;
+        let (x, y) = (eye_offset[a], eye_offset[b]);
+        eye_offset[a] = angle.cos() * x - angle.sin() * y;
+        eye_offset[b] = angle.sin() * x + angle.cos() * y;
     }
-    eye
+    let center = lla_to_ecef(&camera.center, &Ellipsoid::wgs84());
+    [
+        center.x + eye_offset[0],
+        center.y + eye_offset[1],
+        center.z + eye_offset[2],
+    ]
 }
 
 /// Builds north-up textured triangles in projected metres or ECEF metres.
@@ -388,6 +397,7 @@ fn build_mesh(
 /// GPU-owned image. Drop to release resources; fetch it once and rebuild geometry as the view changes.
 pub struct WgpuWmsImage {
     two_d: bool,
+    has_transparency: bool,
     bounds: BoundingBox,
     wrapped_extent: Option<WrappedWmsExtentDegrees>,
     patch_u_ranges: Option<Box<[[f64; 2]]>>,
@@ -530,6 +540,7 @@ impl WgpuWmsImage {
         )?;
         Ok(Self {
             two_d: controller.view_mode == "2D",
+            has_transparency: image.pixels.chunks_exact(4).any(|rgba| rgba[3] < 255),
             bounds: image.bounds,
             wrapped_extent: None,
             patch_u_ranges: None,
@@ -611,6 +622,7 @@ impl WgpuWmsImage {
         )?;
         Ok(Self {
             two_d: controller.view_mode == "2D",
+            has_transparency: image.pixels.chunks_exact(4).any(|rgba| rgba[3] < 255),
             bounds: first_patch.bounds,
             wrapped_extent: Some(image.extent),
             patch_u_ranges: Some(image.patch_u_ranges.to_vec().into_boxed_slice()),
@@ -699,18 +711,31 @@ impl WgpuWmsImage {
     }
 
     /// Draw inside the same color render pass used by `render_raster_tiles`.
+    ///
+    /// For partially transparent pixels, draw opaque world geometry **before**
+    /// this image so the translucent pass blends over its existing color.
+    /// Draw further translucent layers in the intended back-to-front order.
+    /// This uses ordered alpha blending, not order-independent transparency;
+    /// an opaque draw submitted afterward can overwrite the blended color.
     pub fn render<'a>(&'a self, pipeline: &'a WgpuGpuPipeline, pass: &mut wgpu::RenderPass<'a>) {
         if self.vertex_count == 0 {
             return;
         }
-        pass.set_pipeline(if self.two_d {
-            &pipeline.raster_2d_pipeline
-        } else {
-            &pipeline.raster_pipeline
-        });
         pass.set_bind_group(0, &pipeline.bind_group, &[]);
         pass.set_bind_group(1, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        if !self.two_d && self.has_transparency {
+            // Filtered alpha at even a 0/255 texel boundary is fractional.
+            // Write depth only where the *sampled* fragment is fully opaque;
+            // blend fractional fragments afterward without changing depth.
+            pass.set_pipeline(&pipeline.raster_wms_opaque_pipeline);
+            pass.draw(0..self.vertex_count, 0..1);
+            pass.set_pipeline(&pipeline.raster_translucent_pipeline);
+        } else if self.two_d {
+            pass.set_pipeline(&pipeline.raster_2d_pipeline);
+        } else {
+            pass.set_pipeline(&pipeline.raster_pipeline);
+        }
         pass.draw(0..self.vertex_count, 0..1);
     }
 }
@@ -724,6 +749,7 @@ mod tests {
         NativeMapDataError,
     };
     use olayer_core::terrain::RgbElevationEncoding;
+    use olayer_core::terrain::{ElevationGrid, ElevationGridCrs};
     use olayer_map_core::{CoordinateReferenceSystem, UrlParts};
     use std::{
         num::{NonZeroU32, NonZeroUsize},
@@ -743,6 +769,124 @@ mod tests {
             CoordinateReferenceSystem::epsg(4326).unwrap(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn noaa_25d_wms_and_terrain_edges_follow_their_bounded_lattices() {
+        use olayer_core::geodesy::ellipsoid::Ellipsoid;
+        use olayer_core::projections::WebMercator;
+
+        let bounds = BoundingBox::new(
+            -25.0,
+            49.99583333333334,
+            -24.9,
+            50.10416666666667,
+            CoordinateReferenceSystem::epsg(4326).unwrap(),
+        )
+        .unwrap();
+        let mut controller =
+            NativeController::new(50.05_f64.to_radians(), (-24.95_f64).to_radians()).unwrap();
+        controller.projection = Box::new(WebMercator::new(Ellipsoid::wgs84()).unwrap());
+        controller.view_mode = "2.5D".into();
+        controller.camera.center.height = -3_446.169;
+        controller.camera.viewport_base_meters = 50_000.0;
+        controller.camera.aspect_ratio = 1280.0 / 720.0;
+        controller.camera.pitch = 35.0_f64.to_radians();
+        let dx = (bounds.max_x - bounds.min_x) / 24.0;
+        let dy = (bounds.max_y - bounds.min_y) / 26.0;
+        let node_bounds = [
+            (bounds.min_x + dx / 2.0).to_radians(),
+            (bounds.min_y + dy / 2.0).to_radians(),
+            (bounds.max_x - dx / 2.0).to_radians(),
+            (bounds.max_y - dy / 2.0).to_radians(),
+        ];
+        controller.terrain.load_elevation_grid(
+            "noaa-edge-fixture".into(),
+            ElevationGrid::new(
+                ElevationGridCrs::Geographic,
+                node_bounds,
+                24,
+                26,
+                vec![-3_446.169; 24 * 26].into_boxed_slice(),
+                None,
+            )
+            .unwrap(),
+        );
+        let terrain = WgpuGpuPipeline::generate_terrain_vertices(&controller, 1.0);
+        let wms = build_wms_mesh_with_surface_offset(
+            bounds,
+            &controller,
+            WmsMeshOptions {
+                subdivisions: 32,
+                drape_terrain: true,
+            },
+            25.0,
+        )
+        .unwrap();
+        assert!(!terrain.is_empty() && !wms.is_empty());
+        let matrix = controller
+            .camera
+            .get_25d_view_proj_matrix(controller.projection.as_ref())
+            .unwrap();
+        let envelope = |vertices: Vec<[f32; 3]>| {
+            vertices.into_iter().fold(
+                [
+                    f64::INFINITY,
+                    f64::INFINITY,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                ],
+                |mut edges, position| {
+                    let p = position.map(f64::from);
+                    let coordinate = |row: usize| {
+                        f64::from(matrix[row]) * p[0]
+                            + f64::from(matrix[row + 4]) * p[1]
+                            + f64::from(matrix[row + 8]) * p[2]
+                            + f64::from(matrix[row + 12])
+                    };
+                    let w = coordinate(3);
+                    assert!(w.is_finite() && w > 0.0);
+                    let x = (coordinate(0) / w + 1.0) * 640.0;
+                    let y = (1.0 - coordinate(1) / w) * 360.0;
+                    edges[0] = edges[0].min(x);
+                    edges[1] = edges[1].min(y);
+                    edges[2] = edges[2].max(x);
+                    edges[3] = edges[3].max(y);
+                    edges
+                },
+            )
+        };
+        let terrain_box = envelope(
+            terrain
+                .iter()
+                .filter(|vertex| vertex.terrain_known > 0.5)
+                .map(|vertex| vertex.position)
+                .collect(),
+        );
+        let wms_box = envelope(wms.iter().map(|vertex| vertex.position).collect());
+        // PixelIsArea edges lie half a 24x26 source cell beyond the node
+        // domain. The independent 32-cell terrain/WMS lattices may each lose
+        // an additional boundary cell when any sampled corner is unknown.
+        // Project the actual retained triangles at the fixed 1280x720 camera:
+        // their envelopes predict the independently captured client edges
+        // (terrain x~519..761, y~187..495; WMS x~510..770, y~181..499).
+        for (edges, expected) in [
+            (terrain_box, [519.14, 186.66, 760.86, 495.37]),
+            (wms_box, [510.15, 180.82, 769.84, 499.40]),
+        ] {
+            for (actual, expected) in edges.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 2.0,
+                    "projected fixture edge changed: actual={edges:?}, expected={expected:?}"
+                );
+            }
+        }
+        for (terrain_edge, wms_edge) in terrain_box.into_iter().zip(wms_box) {
+            assert!(
+                (terrain_edge - wms_edge).abs() < 10.0,
+                "projected edge difference exceeds the fixed fixture's cell/lattice inset: terrain={terrain_box:?}, wms={wms_box:?}"
+            );
+        }
     }
 
     #[test]
@@ -1352,6 +1496,214 @@ mod tests {
                 urls.lock().unwrap().len(),
                 1,
                 "switching dimensions must not refetch the image"
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a headless WGPU adapter; run explicitly with --ignored"]
+    fn bathymetry_wms_renders_on_the_visible_globe_hemisphere() {
+        pollster::block_on(async {
+            let instance = wgpu::Instance::default();
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions::default())
+                .await
+                .expect("headless WGPU adapter");
+            let (device, queue) = adapter
+                .request_device(&wgpu::DeviceDescriptor::default(), None)
+                .await
+                .unwrap();
+            let pipeline = WgpuGpuPipeline::with_depth(
+                &device,
+                wgpu::TextureFormat::Rgba8Unorm,
+                Some(wgpu::TextureFormat::Depth32Float),
+            );
+            let mut controller =
+                NativeController::new(50.05_f64.to_radians(), -24.95_f64.to_radians()).unwrap();
+            controller.view_mode = "3D".into();
+            controller.camera.zoom = 1000.0;
+            controller.camera.aspect_ratio = 1.0;
+            controller.camera.center.height = -3_400.0;
+            let geographic_bounds = BoundingBox::new(
+                -25.0,
+                49.99583333333334,
+                -24.9,
+                50.10416666666667,
+                CoordinateReferenceSystem::epsg(4326).unwrap(),
+            )
+            .unwrap();
+            controller.terrain.load_elevation_grid(
+                "test-bathymetry".into(),
+                ElevationGrid::new(
+                    ElevationGridCrs::Geographic,
+                    [
+                        geographic_bounds.min_x.to_radians(),
+                        geographic_bounds.min_y.to_radians(),
+                        geographic_bounds.max_x.to_radians(),
+                        geographic_bounds.max_y.to_radians(),
+                    ],
+                    3,
+                    3,
+                    vec![-3_400.0; 9].into_boxed_slice(),
+                    None,
+                )
+                .unwrap(),
+            );
+            let make_image = |rgba: [u8; 4]| MapImage {
+                pixels: rgba.repeat(4).into_boxed_slice(),
+                width: NonZeroU32::new(2).unwrap(),
+                height: NonZeroU32::new(2).unwrap(),
+                format: olayer_map_core::ImageFormat::Png,
+                crs: geographic_bounds.crs,
+                bounds: geographic_bounds,
+            };
+            let sea_level_image = make_image([0, 0, 255, 255]);
+            let bathymetry_image = make_image([255, 0, 0, 255]);
+            let sea_level = WgpuWmsImage::new(
+                &device,
+                &queue,
+                &pipeline,
+                &sea_level_image,
+                &controller,
+                WmsMeshOptions::default(),
+            )
+            .unwrap();
+            let bathymetry = WgpuWmsImage::new_with_surface_offset(
+                &device,
+                &queue,
+                &pipeline,
+                &bathymetry_image,
+                &controller,
+                WmsMeshOptions {
+                    subdivisions: 32,
+                    drape_terrain: true,
+                },
+                25.0,
+            )
+            .unwrap();
+            assert!(
+                sea_level.vertex_count > 0,
+                "sea-level WMS mesh should be visible"
+            );
+            assert!(
+                bathymetry.vertex_count > 0,
+                "bathymetry WMS mesh should be visible"
+            );
+            queue.write_buffer(
+                &pipeline.uniform_buffer,
+                0,
+                bytemuck::cast_slice(&controller.camera.get_3d_view_proj_matrix().unwrap()),
+            );
+            let target = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bathymetry WMS overlay depth regression"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let depth = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("bathymetry WMS overlay depth"),
+                size: wgpu::Extent3d {
+                    width: 64,
+                    height: 64,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Depth32Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("bathymetry WMS overlay readback"),
+                size: 64 * 64 * 4,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let render = || {
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let view = target.create_view(&Default::default());
+                    let depth_view = depth.create_view(&Default::default());
+                    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("bathymetry WMS overlay regression"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &view,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: &depth_view,
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Store,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                    });
+                    sea_level.render(&pipeline, &mut pass);
+                    bathymetry.render(&pipeline, &mut pass);
+                }
+                encoder.copy_texture_to_buffer(
+                    target.as_image_copy(),
+                    wgpu::ImageCopyBuffer {
+                        buffer: &readback,
+                        layout: wgpu::ImageDataLayout {
+                            offset: 0,
+                            bytes_per_row: Some(256),
+                            rows_per_image: Some(64),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: 64,
+                        height: 64,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit(Some(encoder.finish()));
+                let (sender, receiver) = std::sync::mpsc::channel();
+                readback
+                    .slice(..)
+                    .map_async(wgpu::MapMode::Read, move |result| {
+                        sender.send(result).unwrap()
+                    });
+                device.poll(wgpu::Maintain::Wait);
+                receiver.recv().unwrap().unwrap();
+                let pixels = readback.slice(..).get_mapped_range();
+                let result =
+                    pixels
+                        .chunks_exact(4)
+                        .fold((0_usize, 0_usize), |(red, blue), rgba| {
+                            (
+                                red + usize::from(rgba[0] > 200 && rgba[2] < 20),
+                                blue + usize::from(rgba[2] > 200 && rgba[0] < 20),
+                            )
+                        });
+                drop(pixels);
+                readback.unmap();
+                result
+            };
+            let visible_pixels = render();
+            assert!(
+                visible_pixels.1 > 0,
+                "sea-level imagery should cover part of the scene; red/blue={visible_pixels:?}"
+            );
+            assert!(
+                visible_pixels.0 > 0,
+                "3D bathymetry WMS must render visible red pixels; red/blue={visible_pixels:?}"
             );
         });
     }

@@ -152,16 +152,40 @@ fn paired_noaa_response_installs_actual_cell_center_grid() {
 
 #[test]
 fn failed_pair_never_replaces_existing_terrain() {
-    for (north, missing, transport_failure) in [
+    for (case, (north, missing, transport_failure)) in [
         (50.105, false, false),
         (50.10416666666667, true, false),
         (50.10416666666667, false, true),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let engine = TerrainEngine::new();
         prior_grid(&engine);
-        assert!(source(north, missing, transport_failure)
-            .install(&engine, "etopo")
-            .is_err());
+        let result = source(north, missing, transport_failure).install(&engine, "etopo");
+        match case {
+            0 => assert!(
+                matches!(
+                    &result,
+                    Err(NativeMapDataError::InvalidTerrainData(message))
+                        if message == "bed and geoid response grids do not coincide"
+                ),
+                "unexpected extent error: {result:?}"
+            ),
+            1 => assert!(
+                matches!(
+                    &result,
+                    Err(NativeMapDataError::InvalidTerrainData(message))
+                        if message == "paired response contains a missing or ambiguous sample"
+                ),
+                "unexpected NoData error: {result:?}"
+            ),
+            2 => assert!(
+                matches!(&result, Err(NativeMapDataError::HttpRequestFailed)),
+                "unexpected transport error: {result:?}"
+            ),
+            _ => unreachable!("the failure cases are listed above"),
+        }
         assert!(
             (engine
                 .get_elevation(50.04791666666667, -24.94791666666667)
@@ -285,6 +309,143 @@ fn noaa_negative_terrain_produces_visible_offscreen_pixels() {
             "NOAA negative terrain invisible at zoom {zoom}"
         );
     }
+    let globe_visible = offscreen_noaa_visible_pixels_3d(1000.0);
+    assert!(globe_visible > 0, "NOAA negative terrain invisible in 3D");
+}
+
+fn offscreen_noaa_visible_pixels_3d(zoom: f64) -> usize {
+    pollster::block_on(async {
+        let instance = wgpu::Instance::default();
+        let adapter = instance
+            .request_adapter(&wgpu::RequestAdapterOptions::default())
+            .await
+            .expect("headless adapter");
+        let (device, queue) = adapter
+            .request_device(&wgpu::DeviceDescriptor::default(), None)
+            .await
+            .unwrap();
+        let mut pipeline = WgpuGpuPipeline::with_depth(
+            &device,
+            wgpu::TextureFormat::Rgba8Unorm,
+            Some(wgpu::TextureFormat::Depth32Float),
+        );
+        let mut controller =
+            NativeController::new(50.05_f64.to_radians(), -24.95_f64.to_radians()).unwrap();
+        controller.view_mode = "3D".to_owned();
+        controller.camera.zoom = zoom;
+        controller.camera.aspect_ratio = 1.0;
+        source(50.10416666666667, false, false)
+            .install(&controller.terrain, "etopo")
+            .unwrap();
+        controller.camera.center.height = controller
+            .terrain
+            .get_elevation(
+                controller.camera.center.lat.to_degrees(),
+                controller.camera.center.lon.to_degrees(),
+            )
+            .unwrap();
+        let matrix = controller.camera.get_3d_view_proj_matrix().unwrap();
+        queue.write_buffer(&pipeline.uniform_buffer, 0, bytemuck::cast_slice(&matrix));
+        pipeline.rebuild_terrain_buffers(&controller, &device, &queue, 1.0);
+        pipeline.set_terrain_style(
+            &queue,
+            &TerrainStyle {
+                mode: 0,
+                min_elevation: -3600.0,
+                max_elevation: -3000.0,
+                aircraft_altitude: 0.0,
+                light_azimuth_deg: 315.0,
+                light_altitude_deg: 45.0,
+                contour_interval: 0.0,
+            },
+        );
+        let size = wgpu::Extent3d {
+            width: 64,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let color = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 64 * 256,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let color_view = color.create_view(&Default::default());
+            let depth_view = depth.create_view(&Default::default());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("NOAA 3D bathymetry regression"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pipeline.render_terrain(&mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            color.as_image_copy(),
+            wgpu::ImageCopyBuffer {
+                buffer: &readback,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(256),
+                    rows_per_image: Some(64),
+                },
+            },
+            size,
+        );
+        queue.submit(Some(encoder.finish()));
+        let (tx, rx) = std::sync::mpsc::channel();
+        readback
+            .slice(..)
+            .map_async(wgpu::MapMode::Read, move |result| tx.send(result).unwrap());
+        device.poll(wgpu::Maintain::Wait);
+        rx.recv().unwrap().unwrap();
+        let visible = readback
+            .slice(..)
+            .get_mapped_range()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|rgba| rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 0)
+            .count();
+        visible
+    })
 }
 
 fn offscreen_noaa_visible_pixels(zoom: f64) -> usize {

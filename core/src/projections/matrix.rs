@@ -127,7 +127,8 @@ impl Matrix4 {
         if ![fovy_rad, aspect, near, far]
             .iter()
             .all(|value| value.is_finite())
-            || !(0.0 < fovy_rad && fovy_rad < std::f32::consts::PI)
+            || fovy_rad <= 0.0
+            || fovy_rad >= std::f32::consts::PI
             || aspect <= 0.0
             || near <= 0.0
             || far <= near
