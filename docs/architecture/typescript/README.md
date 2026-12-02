@@ -7,7 +7,7 @@ This document presents the high-level organization of the **Olayer TS SDK** comp
 
 ## Current integration guides
 
-Use [map guides](../../guides/maps/README.md) for WMS/WFS/WCS and shared depth, [terrain](../../guides/terrain.md) for altitude/appearance, and [TypeScript reference](../../reference/typescript.md) for API lookup. The [WASM component](wasm/arch.md) documents the mathematical boundary; Map Core publication is separate.
+Use [map guides](../../guides/maps/README.md) for WMS/WFS/WCS and shared depth, [terrain](../../guides/terrain.md) for altitude/appearance, and [TypeScript reference](../../reference/typescript.md) for API lookup. The [WASM component](wasm/arch.md) documents the mathematical boundary and its JSON wire-v1 Map Core facade; browser providers still use TypeScript runtime request adapters. See [Map Core architecture](../map-core.md) for the distinction between that facade and generated Rust model classes.
 
 ## 1. TS SDK Component Diagram
 
@@ -39,7 +39,7 @@ graph TB
     %% Edge Elements
     wasm_bridge["🔗 Bridge WASM (wasm-bindgen)<br>[WASM Interop]"]:::wasmBridge
     canvas_2d["🖥️ Canvas 2D API<br>[Browser API]"]:::browser
-    webgl_ctx["🎮 WebGL2 / WebGPU Context<br>[Browser API]"]:::browser
+    webgl_ctx["🎮 WebGL2 Context<br>[Browser API]"]:::browser
 
     %% Input and Output Flows
     host -->|1. Configures and interacts| controller
@@ -89,6 +89,6 @@ Aviation controller tactical measurement tools and procedural geometry generator
 * Complete technical detail: [arch.md](tools/arch.md)
 
 ### 🎨 2.5 Render Pipelines & Texture Atlas
-Graphic drawing engines. Contains the GPU rendering pipeline (WebGL2), the CPU radar pipeline (with anti-overlap algorithm/anti-cluttering), and the Texture Atlas Manager.
+Graphic drawing engines. The current GPU renderer is WebGL2; dynamic targets/labels use Canvas 2D with CPU projection/anti-cluttering. A WebGL2 Texture Atlas Manager is exposed for symbol registration, but it is not a general instanced target renderer.
 * Complete technical detail: [arch.md](renderer/arch.md)
 

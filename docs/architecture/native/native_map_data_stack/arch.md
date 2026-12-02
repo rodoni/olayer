@@ -6,9 +6,9 @@ This document details the architectural design and technical specification of th
 
 ## 1. Overview
 
-The **Native Map Provider layer** is the I/O and caching adapter of the Native SDK. It executes requests produced by transport-independent `olayer-map-core` contracts and provides decoded WMS, WMTS, WFS, WCS, terrain and operational data to the renderers and `olayer-core`.
+The **Native Map Provider layer** groups source-specific I/O and cache adapters of the Native SDK. It uses transport-independent `olayer-map-core` contracts where a source needs OGC requests. Concrete sources cover different subsets; this is not one uniform WMS/WMTS/WFS/WCS implementation.
 
-The provider owns HTTP/filesystem access, worker lifecycle, decoding, retries and bounded caches. CRS mathematics, tile-matrix validation and OGC request construction remain outside this layer.
+Network/file access, decoding, retries and cache ownership live at individual provider/source boundaries; CRS mathematics and OGC request construction remain in Core/Map Core. The concrete `GeoserverWmtsSource` has a bounded worker thread. Do not generalize that worker lifecycle to every native provider or decoder.
 
 ```mermaid
 graph LR
@@ -52,7 +52,7 @@ The native provider uses separate adapters over shared request contracts:
 | WFS | feature collection | projected vectors | terrain vectors | ECEF/billboards |
 | WCS | raster coverage | overlay | elevation/grid | elevation/volume |
 
-The current `GeoserverWmtsSource` is the first concrete adapter. Future adapters must not duplicate URL, CRS or tile-matrix rules; those belong to Map Core/OGC request builders.
+These are possible representations, not a promise that every adapter/service is validated in every view mode. `WmsMapSource`, `WfsFeatureSource` and WCS sources/decoders exist for bounded paths; `GeoserverWmtsSource` is the concrete asynchronous cached WMTS tile source. The rendering adapters have separate tests/acceptance scopes. New sources must use Map Core request/CRS/tile-matrix rules rather than duplicating them.
 
 ## 4. Terrain Ingestion (DTED)
 
@@ -70,7 +70,7 @@ Unlike the WebAssembly version (which consumes elevation tiles via HTTP requests
 * **GeoServer WMTS source:** `GeoserverWmtsSource` fetches and decodes raster
   tiles on a worker thread, deduplicates pending keys, bounds the decoded pixel
   cache, and terminates the worker when the final clone is dropped.
-* **Initialization:** In [main.rs](../../../../sdk/native/demo/src/main.rs), mock tile reading/generation is performed for the São Paulo TMA area and its subsequent injection into the controller.
+* **Demo integration:** The native demo can install fixture buffers or the checksum-verified, source-derived NOAA bed/geoid subset. This is sample/host wiring, not a provider-owned universal data-paging policy or live WCS conformance claim.
 
 ---
 
@@ -84,7 +84,7 @@ Aircraft telemetry packets in the airspace (usually received from radar or ADS-B
 
 ## 6. C-FFI Integration for Host Systems
 
-For C/C++ host applications, the loading and manipulation of these data are exposed through safe FFI functions located in [c_ffi_bridge/mod.rs](../../../../sdk/native/src/c_ffi_bridge/mod.rs):
+For C/C++ hosts, selected engine operations and Map Core wire-v1 JSON calls are exposed through `unsafe extern "C"` functions in [c_ffi_bridge](../../../../sdk/native/src/c_ffi_bridge). Each pointer-taking export has an explicit safety contract; the Rust APIs remain direct safe Rust calls.
 
 * **Load Terrain:** `olayer_terrain_engine_load_tile`
 * **Unload Terrain:** `olayer_terrain_engine_unload_tile`

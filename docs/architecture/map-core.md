@@ -1,6 +1,6 @@
 # Map Core and SDK provider architecture
 
-Map Core is the transport-independent OGC contract layer. Its [public reference](../reference/map-core.md) links to the actual modules and generated Rust documentation.
+Map Core (`olayer-map-core`) is the transport-independent OGC contract layer. Its [public reference](../reference/map-core.md) links to the actual modules and generated Rust documentation. It is a separate workspace crate beside `olayer-core`, not a subdirectory/package inside the mathematical core.
 
 | Layer | Owns | Does not own |
 |---|---|---|
@@ -10,7 +10,7 @@ Map Core is the transport-independent OGC contract layer. Its [public reference]
 | Native providers | Injected transports, decoder limits and source/cache lifecycle | Core network dependencies |
 | Layers/GPU handles | Projection/ECEF conversion, tessellation, terrain placement, horizon/depth and resource release | Changing the source request merely because display mode changed |
 
-Native providers use `NativeOgcClient<T>` and `OgcTransport`, with a `UreqTransport` adapter. Browser providers use `OgcHttpClient` and the TypeScript OGC builders. Generation/publication of all Map Core models across WASM/C remains separate work.
+Native Rust providers depend on and use `olayer-map-core` request builders and DTOs directly, then pass the resulting requests to `NativeOgcClient<T>`/`OgcTransport` (`UreqTransport` is one adapter). The Rust WASM crate and C ABI expose the versioned **JSON wire-v1** Map Core facade for request building, bounded capabilities summaries and model validation. The browser SDK's runtime network path uses its TypeScript `ogc.ts`/`wmts.ts` adapters aligned with those contracts; it does not instantiate generated Rust model classes. Thus Map Core is consumed directly by native Rust, bridged as JSON operations through WASM/C, and mirrored by TypeScript runtime adapters. Full per-model generated bindings are not the wire-v1 delivery contract.
 
 ## Coordinate and response rules
 

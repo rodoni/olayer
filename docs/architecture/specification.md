@@ -162,6 +162,8 @@ The *Host* application controls the *time-step throttling*, allowing dynamic upd
 
 ## 7. Map Server Infrastructure (Data Providers)
 
+This section records a **recommended production integration profile**, not a service deployment bundled with the repository. The GeoServer/PostGIS/GWC products below are host-selected external systems. Current SDK source/provider coverage is described in the implementation guides and roadmap; the normative deployment recommendations below are not claims that each service combination is currently installed or automatically enforced.
+
 To feed the framework with cartographic and aviation structural data, the project will adopt the following server stack:
 
 ### 7.1 Application Server: GeoServer
@@ -174,37 +176,39 @@ To feed the framework with cartographic and aviation structural data, the projec
 * The geographic database will store complex spatial features with `GIST` indexing to optimize sector rendering requests.
 
 ### 7.3 Delivery Optimization: GeoWebCache (GWC)
-* Every background map request from the framework must mandatorily hit the GeoWebCache layer in MVT or WMTS format (Raster, for satellite images). Use of pure/dynamic WMS for real-time operational screens is prohibited to avoid map server overload.
+* **Production recommendation:** route high-volume tiled background maps through GeoWebCache in MVT or WMTS form (raster for satellite imagery). Direct/dynamic WMS is not the recommended continuous basemap path because of server load, but bounded, explicitly budgeted WMS overlays/diagnostics remain supported by the adapters. This deployment policy is not enforced by the library.
 
 ### 7.4 Map Data Stack (Map Data Stack)
-To isolate the network and file management from WebGL rendering and radar calculations, the SDKs implement the data stack based on `MapDataSource`:
-* **`VectorTileSource` (MVT / GeoServer):** Manages paging and geometric calculation of the camera's visible limits (Bounding Box) in real-time, performing parallel searches of vector blocks in GeoServer.
-* **`RasterTileSource` (WMTS / OSM):** Controls map image download and asynchronous texture upload to the GPU.
-* **`TerrainTileSource` (DTED / Terrain):** Automatic paging based on controller position. The provider resolves network URLs, deduplicates concurrent requests, retries transient failures, honors abort signals, and uses LRU eviction with explicit `unload_tile` calls to ensure stable RAM/WASM consumption.
-* **Decoupling by Concurrency:** Complex geographic format decoding (MVT/DTED) will be executed in support threads (Web Workers in browser, local threads in desktop) so that the main rendering thread never blocks radar traffic.
+The TypeScript and native SDKs have separate source adapters; their APIs are not one shared runtime registry. Both keep acquisition/decoding outside the mathematical Core and Map Core contracts:
+* **Browser `TerrainTileSource` (DTED):** Exposes explicit `loadTile` calls, URL resolution, request deduplication, retries/abort and a bounded LRU. Camera-driven request selection is an integration/host responsibility, not an automatic guarantee of this class. Browser WMS/WMTS/WFS/WCS and RGB/GeoTIFF terrain live in separate TypeScript adapters.
+* **Browser WMS/WMTS/WFS/WCS adapters:** Use browser fetch/decode/cache APIs and TypeScript runtime URL builders aligned with Map Core; the optional Rust WASM JSON wire-v1 facade is a separate callable API, not the runtime provider's request path.
+* **Native terrain/source adapters:** `TerrainDataSource` ingests DTED buffers; native WCS/GeoTIFF and WMTS/WMS/WFS paths are separate adapters/sources with their own bounds and cache rules.
+* **Concurrency status:** Async browser fetch does not imply Web Worker decoding. No general browser Web Worker/off-main-thread decode exists; the concrete native `GeoserverWmtsSource` has a worker thread. Offloading additional decoders is a future, workload-measured optimization, not a uniform current guarantee.
 
 ---
 
-## 8. Proposed Code Repository Structure
+## 8. Current Workspace Structure
+
+The three top-level implementation directories are sibling boundaries: `core/` owns mathematical/domain logic, `map-core/` owns transport-independent OGC contracts, and `sdk/` owns the browser and native adapters/bindings. Cargo lists five Rust workspace members in those locations; the TypeScript package also lives under `sdk/ts/`. The diagram selects relevant paths rather than reproducing every module:
 
 ```text
-├── core/                  # Pure Rust Code (Agnostic and Mathematical)
+olayer/
+├── Cargo.toml                  # Workspace: core, map-core, sdk/ts/wasm, sdk/native, sdk/native/demo
+├── core/                       # olayer-core: geodesy, camera, projections, terrain, symbols, etc.
 │   ├── Cargo.toml
 │   └── src/
-│       ├── geodesy/       # Geodetic Formulas and ECEF Module (WGS84)
-│       ├── camera/        # CameraState Management and View-Proj Matrices for 2D/2.5D/3D
-│       ├── terrain/       # DTED File Parsing and O(1) Altitude Index
-│       ├── sld/           # XML Parser for Styled Layer Descriptor Files
-│       └── projections/   # Projection Algorithms (Stereographic, LCC, Mercator)
-│
+├── map-core/                   # olayer-map-core: OGC requests, CRS, bounds, tiles and wire-v1
+│   ├── Cargo.toml
+│   └── src/
 └── sdk/
-    ├── ts/                # TypeScript SDK for Browsers
-    │   └── wasm/          # wasm-bindgen export layer for TypeScript
-    │
-    └── native/            # Native Desktop SDK and C-FFI
-        ├── c_ffi_bridge/  # C-FFI Export (cbindgen)
-        └── desktop/       # Native desktop application (WGPU/winit/egui)
+    ├── ts/                    # Browser TypeScript SDK (package.json, src/)
+    │   └── wasm/              # olayer-wasm: Core bindings and Map Core JSON wire-v1 facade
+    └── native/                # olayer-native: providers, wgpu rendering and C-FFI
+        ├── src/c_ffi_bridge/
+        └── demo/              # olayer-desktop-demo: winit/wgpu/egui example host
 ```
+
+The [C4 architecture diagram and detailed workspace tree](README.md#6-current-workspace-structure-mapped-to-components) show the same boundaries. `sdk/native/demo/` is the real desktop example path; there is no `sdk/native/desktop/` crate. A directory hierarchy does not imply a dependency direction: native Rust uses both `olayer-core` and `olayer-map-core`, the WASM crate bridges both, and browser runtime OGC providers use TypeScript adapters aligned with Map Core.
 
 ---
 

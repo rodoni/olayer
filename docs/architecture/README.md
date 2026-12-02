@@ -1,7 +1,7 @@
 # Software Architecture: Olayer
 ## Hybrid GIS Framework for Air Traffic Control (ATC)
 
-This document describes the architecture and design rationale of the **Olayer** project, mapped from the requirements defined in the [Technical Specification (spec.md)](specification.md). The design uses the **C4 Model** (Context, Containers, Components, and Processes/Code) to illustrate the division of responsibilities, data flows, and mission-critical structural decisions.
+This document describes the architecture and design rationale of the **Olayer** project, mapped from the requirements in the [Technical Specification](specification.md). It uses the standard **C4 levels** (System Context, Containers, Components and Code) for structural views; the sequence diagrams later in this document are supplemental process-flow illustrations, not C4 Level 4 code diagrams.
 
 ## Component documentation
 
@@ -34,11 +34,11 @@ graph TB
         olayer["🌍 Olayer GIS ATC Framework<br>[Software System]<br>GIS framework for high-performance spatial processing and projection."]:::system
     end
     
-    %% External Systems
+    %% Example external systems (host-selected, not deployed by this repository)
     host_app["📱 ATC Host Application<br>[Software System]<br>Client or ATC console application (Web/Desktop) that consumes Olayer."]:::system
-    geoserver["🗺️ GeoServer / GeoWebCache<br>[External System]<br>Map server providing MVT, WMTS, and SLD styling."]:::external
+    geoserver["🗺️ GeoServer / GeoWebCache<br>[Example External System]<br>Optional map server; not shipped or deployed by this repository."]:::external
     sensor_feed["📡 ATC Sensor Feed<br>[External System]<br>Raw data provider (ADS-B, ASTERIX, radar feeds)."]:::external
-        terrain_source["🏔️ Terrain Server / Repository<br>[External System]<br>Provides elevation data (DTED, RGB tiles, GeoTIFF/COG) via HTTP or locally."]:::external
+    terrain_source["🏔️ Terrain Server / Repository<br>[Example External System]<br>Optional data source; host/provider supplies network or file access."]:::external
     
     %% Relationships
     dev -->|Integrates and configures in code| host_app
@@ -52,6 +52,8 @@ graph TB
 ```
 
 ### Actors and Systems
+
+GeoServer/GWC, PostGIS, sensor feeds and terrain repositories are **example integration context**, not deployment components managed by this repository. A host selects the service and passes network/file results through the SDK/provider boundary.
 
 | Element | Type | Description |
 | :--- | :--- | :--- |
@@ -67,29 +69,35 @@ graph TB
 
 ## 2. Level 2: Container Diagram
 
-Olayer is designed as a hybrid framework. It divides itself into a shared Rust core and specific bindings for web (WebAssembly) and desktop (Native) environments.
+Olayer is designed as a hybrid framework. It combines a mathematical Rust core, a separate transport-free OGC Map Core crate, and web (WebAssembly/TypeScript) and desktop (Native) SDK packages.
+
+In strict C4 terminology, the browser/native host processes and external services are runtime containers; the Rust `core`, `map-core`, TS SDK and native SDK shown in this logical view are linked packages/modules, not independently deployed services. The diagram groups them to show code dependencies alongside the runtime boundaries.
 
 ```mermaid
 graph TB
     classDef container fill:#438DD5,stroke:#3b7cbd,color:#ffffff,stroke-width:2px;
     classDef external fill:#999999,stroke:#888888,color:#ffffff,stroke-width:2px;
     classDef host fill:#1168BD,stroke:#0f5ca7,color:#ffffff,stroke-width:2px;
+    classDef core fill:#E1F5FE,stroke:#0288D1,color:#01579B,stroke-width:2px;
 
     subgraph Web_Browser ["Browser Environment (Web Client)"]
         host_web["📱 Host App Web<br>[TypeScript/React/Vue]"]:::host
-        ts_sdk["📦 Olayer TS SDK<br>[TypeScript Container]<br>Manages the WebGL pipeline, inputs, and rendering loop."]:::container
+        ts_sdk["📦 Olayer TS SDK<br>[TypeScript package in browser host]<br>WebGL2 layers, inputs, map adapters and rendering loop."]:::container
         wasm_bind["🔗 WASM Bindings<br>[Rust/JS Bridge]<br>wasm-bindgen exports and memory buffer management."]:::container
         wasm_core["⚙️ Olayer Core (Rust WASM)<br>[WASM Module]<br>Geodesy, projections, terrain and domain logic."]:::container
-        map_core_web["🗺️ Map Core / OGC Requests<br>[TypeScript Adapters]<br>Aligned WMS, WMTS, WFS and WCS request models."]:::container
+        map_core_web["🗺️ Browser OGC Adapters<br>[TypeScript SDK]<br>Runtime WMS, WMTS, WFS and WCS request builders aligned with Map Core contracts."]:::container
     end
     
     subgraph Desktop_OS ["Native Desktop Environment"]
         host_rust["🖥️ Native Host App<br>[Rust / C++]"]:::host
-        native_sdk["📦 Olayer Native SDK<br>[Rust Container]<br>Native wrapper exposing local APIs and wgpu/Vulkan pipeline."]:::container
+        native_sdk["📦 Olayer Native SDK<br>[Rust library in native host]<br>Native APIs and wgpu pipeline."]:::container
         rust_core["⚙️ Olayer Core (Native)<br>[Rust Library]<br>Native compilation of domain and projection logic."]:::container
-        map_core_native["🗺️ Map Core / OGC Requests<br>[Rust Library]<br>Shared protocol and CRS contracts."]:::container
         native_map_provider["🌐 Native Map Provider<br>[Rust I/O]<br>HTTP, filesystem, decode and cache adapters."]:::container
         local_disk["💽 Local DTED Storage<br>[File System]<br>DTED terrain files on local disk."]:::external
+    end
+
+    subgraph Shared_Map_Contracts ["Shared Rust Workspace Contract Crates"]
+        map_core_contract["🗺️ olayer-map-core<br>[Pure Rust crate]<br>OGC DTOs/builders, CRS/tile metadata and wire-v1."]:::core
     end
     
     subgraph Map_Server_Stack ["Map Data Stack"]
@@ -102,38 +110,42 @@ graph TB
     host_web -->|Instantiates and initializes| ts_sdk
     ts_sdk -->|Calls via JS| wasm_bind
     wasm_bind -->|Executes core routines| wasm_core
-    ts_sdk -->|Uses map-provider adapters| map_core_web
-    map_core_web -->|Builds WMS/WMTS/WFS/WCS requests| geoserver
+    wasm_bind -->|JSON wire-v1 facade calls| map_core_contract
+    ts_sdk -->|Uses TypeScript URL builders| map_core_web
+    map_core_web -->|Returns request URL| ts_sdk
+    ts_sdk -->|Browser provider fetches request| geoserver
     ts_sdk -->|Downloads terrain/GeoTIFF data via HTTP| terrain_repo
     
     %% Native Flows
     host_rust -->|Imports and initializes| native_sdk
     native_sdk -->|Direct static function call| rust_core
     native_sdk -->|Uses native map provider| native_map_provider
-    native_map_provider -->|Uses shared request contracts| map_core_native
-    map_core_native -->|Builds WMS/WMTS/WFS/WCS requests| geoserver
+    native_map_provider -->|Uses olayer-map-core API| map_core_contract
+    native_map_provider -->|Executes HTTP requests| geoserver
     native_sdk -->|Reads terrain data from disk| local_disk
 
     %% Data Infrastructure
     geoserver -->|Spatial query via SQL| postgis
 
-    linkStyle 0,1,2,3,4,5,6,7,8,9 stroke:#555,stroke-width:2px;
+    linkStyle 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14 stroke:#555,stroke-width:2px;
 ```
 
-### Framework Containers
+### Framework Packages in the Runtime Containers
+
+The items below are linked packages/components inside the browser or native host processes, not independently deployed C4 containers.
 
 1. **Olayer Core (Rust - compilable to WASM and Native):**
    * **Responsibility:** All mission-critical mathematical engine. Has no direct I/O access to files or network in the WASM version (passive), processing only memory structures provided by the host layer.
    * **Technology:** Pure Rust (`f64`).
 2. **Map Core / OGC Request Contracts:**
    * **Responsibility:** Pure models, CRS negotiation, tile matrices, bounding boxes and WMS/WMTS/WFS/WCS request construction. It performs no network or filesystem I/O.
-   * **Technology:** Dedicated Rust workspace crate, consumable natively and through WASM.
+   * **Technology:** Dedicated Rust workspace crate used directly by native Rust providers. Its versioned JSON wire-v1 facade is callable through the WASM and C boundaries; browser runtime providers currently use parallel TypeScript request adapters rather than generated Rust model classes.
 3. **WASM Bindings (wasm-bindgen):**
    * **Responsibility:** Memory transition bridge between the JS virtual machine and the WASM linear memory. Minimizes copies using direct buffer references (`ArrayBuffer` for DTED/MVT).
    * **Technology:** `wasm-bindgen`, `js-sys`, `web-sys`.
 4. **Olayer TS SDK (TypeScript):**
-   * **Responsibility:** Client SDK/Framework consumed by web applications. Manages the visual `<canvas>` element lifecycle, orchestrates WebGL/WebGPU shaders, and handles anti-overlapping label calculations (anti-cluttering) on the CPU.
-   * **Technology:** TypeScript, WebGL 2.0 / WebGPU, Canvas 2D API.
+   * **Responsibility:** Client SDK/Framework consumed by web applications. Manages the visual `<canvas>` element lifecycle, orchestrates WebGL2 terrain/map rendering, and draws dynamic targets/labels through Canvas 2D.
+   * **Technology:** TypeScript, WebGL 2.0 and Canvas 2D. A TypeScript WebGPU renderer is not currently implemented.
 5. **Olayer Native SDK (Rust):**
    * **Responsibility:** Wrapper for native desktop applications. Facilitates Core usage with local rendering engines.
    * **Technology:** Rust, optionally C/C++ bindings (`cbindgen`).
@@ -152,12 +164,12 @@ graph TB
     classDef nativeComponent fill:#C8E6C9,stroke:#388E3C,color:#1B5E20,stroke-width:2px;
 
     subgraph TS_SDK_Comp ["TypeScript SDK (Web)"]
-        ts_controller["🎮 TS Controller<br>Loop (15/60 FPS) & Events"]:::component
+        ts_controller["🎮 TS Controller<br>Browser RAF loop & events"]:::component
         ts_layer_manager["🥞 TS Layer Manager<br>Composition and layer control"]:::component
         ts_map_data_stack["🌐 TS Map Provider<br>WMS/WMTS/WFS/WCS + cache"]:::component
         ts_tools["🛠️ TS Tactical Tools<br>RBL, PPL, Holding, ILS, Range Rings, Snail Trails"]:::component
-        ts_gpu_pipe["🎨 WebGL/WebGPU Pipe<br>Static base map drawing"]:::component
-        ts_cpu_pipe["🎯 WebGL/Canvas 2D Pipe<br>Symbols (Atlas) & Anti-clutter"]:::component
+        ts_gpu_pipe["🎨 WebGL2 Pipe<br>Static terrain and raster layers"]:::component
+        ts_cpu_pipe["🎯 Canvas 2D Pipe<br>Dynamic targets, labels and overlays"]:::component
     end
     
     subgraph WASM_Bridge_Comp ["Web Interop"]
@@ -165,26 +177,38 @@ graph TB
     end
 
     subgraph Native_SDK_Comp ["Native SDK (Desktop)"]
-        native_controller["🎮 Native Controller<br>Native loop & Window (winit)"]:::nativeComponent
+        native_api["📦 Native Rust API<br>[olayer-native exports]"]:::nativeComponent
+        native_controller["🎮 Native Controller<br>Camera/projection and target state"]:::nativeComponent
         native_layer_manager["🥞 Native Layer Manager<br>Native layer composition and control"]:::nativeComponent
         map_provider_native["🌐 Native Map Provider<br>WMS/WMTS/WFS/WCS + cache"]:::nativeComponent
         native_tools["🛠️ Native Tactical Tools<br>RBL, PPL, Holding, ILS, Range Rings, Snail Trails"]:::nativeComponent
         native_gpu_pipe["🎨 wgpu Pipe (Matrix)<br>Terrain/background rendering (Vulkan/Metal/DX)"]:::nativeComponent
-        native_cpu_pipe["🎯 wgpu Pipe (Vertex)<br>Symbols (Atlas) & Native anti-clutter"]:::nativeComponent
+        native_cpu_pipe["🎯 CPU/egui Target Pipeline<br>Screen projection and overlay painting"]:::nativeComponent
     end
 
     subgraph FFI_Bridge_Comp ["Native Interop"]
         ffi_bridge["🔗 C-FFI Bridge (cbindgen)<br>C-compatible exports for C++ Host"]:::wasmBridge
     end
 
+    c_host["🧩 External C/C++ Host"]:::host
+    native_demo_host["🖥️ Native Demo Host<br>[winit/egui integration example]"]:::host
+
+    subgraph Map_Core_Comp ["Shared Rust Package (linked, not a runtime service)"]
+        map_core_comp["🗺️ olayer-map-core<br>OGC contracts/builders and wire-v1"]:::coreComponent
+    end
+
     subgraph Rust_Core_Comp ["Agnostic Core Modules (Rust)"]
         geodesy["📐 Geodesy Module<br>ECEF/WGS84, Height, VerticalDatum"]:::coreComponent
         camera["📷 Camera Module<br>CameraState management and View-Proj matrices for 2D/2.5D/3D"]:::coreComponent
         projections["🗺️ Projections Module<br>LCC, Stereographic, Web Mercator"]:::coreComponent
-        terrain["⛰️ Terrain Engine<br>DTED/RGB/COG + altitude modes"]:::coreComponent
+        terrain["⛰️ Terrain Engine<br>DTED/RGB/GeoTIFF/scalar grids + altitude modes"]:::coreComponent
         sld_parser["📄 SLD Parser<br>XML parser and symbol styles"]:::coreComponent
         symbol_registry["🎖️ Symbol Registry<br>Agnostic symbology registry and resolution"]:::coreComponent
         interpolator["⏱️ Target Interpolator<br>Dead Reckoning of dynamic targets"]:::coreComponent
+        aeronautical["🛫 Aeronautical Module<br>AIXM/GeoJSON aviation functions"]:::coreComponent
+        weather["⛈️ Weather Module<br>Radar color, wind barbs and isolines"]:::coreComponent
+        volumetric["📦 Volumetric Module<br>Airspace and trajectory meshes"]:::coreComponent
+        declutter["🏷️ Declutter Module<br>Label placement solver"]:::coreComponent
     end
 
     %% TS SDK Relationships
@@ -198,12 +222,18 @@ graph TB
     ts_cpu_pipe --> wasm_bridge
 
     %% Native SDK Relationships
-    native_controller --> native_layer_manager
+    native_demo_host --> native_controller
+    native_demo_host --> native_layer_manager
+    native_demo_host --> map_provider_native
+    native_demo_host --> native_gpu_pipe
+    native_demo_host --> native_cpu_pipe
+    native_api --> native_controller
+    native_api --> map_provider_native
+    native_api --> native_tools
     native_layer_manager --> native_gpu_pipe
     native_layer_manager --> native_cpu_pipe
-        map_provider_native --> native_controller
     native_tools --> geodesy
-    ffi_bridge --> native_tools
+    c_host -->|Calls exported C ABI| ffi_bridge
 
     %% Core Connections
     wasm_bridge --> geodesy
@@ -213,12 +243,22 @@ graph TB
     wasm_bridge --> sld_parser
     wasm_bridge --> symbol_registry
     wasm_bridge --> interpolator
+    wasm_bridge -->|Optional JSON wire-v1 facade| map_core_comp
     
     ffi_bridge --> geodesy
     ffi_bridge --> terrain
     ffi_bridge --> interpolator
+    ffi_bridge --> aero
+    ffi_bridge --> weather
+    ffi_bridge --> volumetric
+    ffi_bridge --> declutter
+    ffi_bridge --> map_core_comp
+    map_provider_native -->|Direct Rust contract API| map_core_comp
+    native_api --> aeronautical
+    native_api --> weather
+    native_api --> volumetric
+    native_api --> declutter
 
-    linkStyle 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20 stroke:#555,stroke-width:1.5px;
 ```
 
 ### Component Details
@@ -227,7 +267,7 @@ graph TB
 * **[Geodesy Module](../../core/src/geodesy):** Provides WGS84 conversions, solvers, local frames, magnetic/spatial analysis, and validated vertical reference types (`Height`, `VerticalDatum`). It does not query terrain.
 * **[Camera Module](../../core/src/camera):** Manages the three-dimensional geographic navigation state and camera attitude (center, zoom, bearing/yaw, pitch, roll) and calculates the View-Projection matrices for 2D, 2.5D, and 3D in a unified and performant manner.
 * **[Projections Module](../../core/src/projections):** Contains the mathematical formulas to project three-dimensional or geodetic points onto 2D planes. Implements the equations for Stereographic, LCC, and Mercator projections.
-* **[Terrain Engine](../../core/src/terrain):** Manages DTED, RGB, and COG/GeoTIFF sources, samples elevation, resolves altitude modes, and calculates profiles/MSAW. It keeps visual mesh exaggeration outside geodetic altitude resolution.
+* **[Terrain Engine](../../core/src/terrain):** Passively ingests DTED buffers, RGB elevation tiles, GeoTIFF rasters, and validated scalar grids; it samples elevation, resolves altitude modes, and calculates profiles/MSAW. Network/file acquisition is handled by source adapters. The GeoTIFF decoder is a bounded in-memory TIFF parser, not a general COG range/overview service. Visual mesh exaggeration stays outside geodetic altitude resolution.
 * **[SLD Parser](../../core/src/sld):** Syntactic parser (Parser) of XML that converts the OGC SLD (Styled Layer Descriptor) standard into structured style metadata.
 * **[Symbol Registry](../../core/src/symbol_registry):** Unified and agnostic symbology registry that resolves symbol codes (such as VOR or fighter jets) using simplified vector primitives generated from consolidated JSON library files.
 * **[Target Interpolator](../../core/src/interpolator):** Maintains the state table of dynamic targets in 3D geodetic space. For each target, records the last known state vector. Computes interpolated positions via 3D Dead Reckoning based on system time (WGS84 LatLon and heading), completely decoupled from screen projection.
@@ -236,15 +276,15 @@ graph TB
 #### 2. TypeScript SDK Components (Web Client)
 * **TS Controller:** Controls the screen animation loop in the browser using `requestAnimationFrame` and manages dynamic FPS modulation (15 FPS idle / 60 FPS active).
 * **TS Layer Manager:** Coordinates the layer stack (Layer Stack) on the Web, managing the optimized paint cycle with isolation of static and dynamic layers.
-* **TS Map Provider:** Executes browser `fetch`, `Image`/`createImageBitmap`, abort/retry, cache and WebGL uploads for WMS, WMTS, WFS, WCS and terrain sources. It currently uses TypeScript request adapters aligned with Map Core; generated Map Core WASM publication remains pending.
+* **TS Map Provider:** Executes browser `fetch`, `Image`/`createImageBitmap`, abort/retry, cache and WebGL uploads for WMS, WMTS, WFS, WCS and terrain sources. Runtime URLs use TypeScript request adapters aligned with the shared Map Core contracts. The versioned Map Core JSON facade is also exported by `olayer-wasm`; direct generated TypeScript classes for every Rust model are not the provider path.
 * **TS Tactical Tools:** Aviation controller measurement tools and procedural geometry generators: Range and Bearing Line (RBL / CRSR), Projected Position Leader (PPL) vectors with time ticks, racetrack holding patterns, ILS approach funnel cones, concentric range rings, and radar snail trails.
-* **WebGL/WebGPU GPU Pipeline:** Binds static vertex buffers and renders on the GPU from $4 \times 4$ matrices sent by the WASM bridge.
-* **WebGL/Canvas 2D CPU Pipeline:** Renders dynamic targets by resolving sprites in the GPU *Texture Atlas* and calculating label anti-overlapping.
+* **WebGL2 GPU Pipeline:** Renders static terrain/map layers using matrices supplied by the WASM Core. No TypeScript WebGPU backend is currently implemented.
+* **Canvas 2D CPU Pipeline:** Draws dynamic targets and labels. `TextureAtlasManager` can prepare a WebGL texture for registered symbols, but a general GPU-billboard/one-call-instancing target path remains design intent rather than the current render loop.
 
 #### 3. Native SDK Components (Desktop Client)
 * **Native Controller:** Controls the native frame loop and manages local desktop window creation (using the `winit` crate or the host application's message loop).
 * **Native Layer Manager:** Manages the native layer stack for visibility, blending, and repainting at the native level.
-* **Native Map Provider:** Desktop equivalent of data infrastructure. Executes HTTP/filesystem I/O, WMTS/WMS/WFS/WCS decoding, bounded caches and worker lifecycle while consuming Map Core request contracts.
+* **Native Map Provider:** Source-specific adapters execute supported HTTP/filesystem I/O and decoding while consuming Map Core request contracts. Bounded caches exist per source; a background worker is implemented for the concrete GeoServer WMTS source, not as a provider-wide decoding guarantee.
 * **Native Tactical Tools:** Native Rust implementation of tactical measurement tools and procedural geometry generation (`olayer_native::tools`) with C-FFI interoperability.
 * **wgpu GPU Pipeline:** Compiles pipelines and renders on the GPU (Vulkan, Metal, or DirectX 12) through the Rust `wgpu` library to draw 3D terrain and vector background maps.
 * **wgpu CPU/Vertex Pipeline:** Renders dynamic targets on the desktop using instanced calls and *billboards* from a local texture atlas.
@@ -255,7 +295,9 @@ graph TB
 
 ---
 
-## 4. Level 4: Code and Process Flows (Sequence Diagrams)
+## 4. Supplemental Sequence Diagrams (Process Flows, not C4 Level 4 Code Views)
+
+These sequence diagrams are **illustrative logical flows**, not universal SDK call traces or exact API signatures. The host owns sensor ingestion and event/render scheduling. Browser terrain sources and native terrain sources differ; OGC runtime URLs are built by TypeScript adapters in the browser and by `olayer-map-core` in native Rust. The optional WASM Map Core facade is a separate JSON wire-v1 API. Background decoding/concurrency is source-specific, not a general promise for every provider.
 
 ### 4.1 Ping Ingestion and Dynamic Rendering Loop (FPS Throttling)
 
@@ -267,7 +309,7 @@ sequenceDiagram
     participant Host as Host App (TS / C++ / Rust)
     participant SDK as Olayer SDK (TS / Native)
     participant Core as Olayer Core (WASM / Native)
-    participant GPU as GPU (WebGL / WebGPU / wgpu)
+    participant GPU as GPU (WebGL2 / native wgpu)
 
     Note over Host, Core: 1. Sensor Data Ingestion (Async ~1 Hz)
     Host->>SDK: updateTarget(id, latitude, longitude, altitude, heading, speed, timestamp)
@@ -342,6 +384,8 @@ sequenceDiagram
 
 ## 5. Critical Architectural Decisions (ADRs)
 
+The ADRs below capture rationale and target designs. They are not a claim that every optimization is implemented in every SDK; current runtime behavior is identified separately in the component/source documentation.
+
 ### ADR-001: Hybrid Rendering Pipeline (Matrices vs Vertices)
 * **Context:** Drawing complex maps with geographic vectors generates millions of vertices. On the other hand, radar targets (airplanes) require fixedly rotated symbols and legible labels without 3D distortion (*Billboard* effect).
 * **Decision:** The hybrid model was adopted.
@@ -367,86 +411,71 @@ sequenceDiagram
   - The Rust Core will use pre-allocated static vectors for highly dynamic data (such as the list of interpolated targets in the current frame), avoiding repeated memory allocations and deallocations at each rendering frame.
 * **Consequence:** Long-term memory usage stability, predictable browser RAM consumption, and prevention of crashes due to memory exhaustion in continuous operational sessions.
 
-### ADR-005: Display Layer Segregation and Graphics Optimization (Texture Atlases & Framebuffer Cache)
+### ADR-005: Display Layer Segregation and Graphics Optimization (Target: Texture Atlases & Framebuffer Cache)
 * **Context:** Drawing complete maps containing millions of static GIS polygons and relief textures together with dynamic targets in real-time at 60 FPS causes high overhead on the GPU and CPU due to frequent context changes and excessive draw calls. Complex military symbols (NATO APP-6) composed of multiple sub-vectors aggravate this problem if rendered individually each frame.
-* **Decision:** The framework will adopt a layer-based segregated rendering strategy:
-  - **Cycle Separation:** Static background map layers (MVT and elevation) will be rendered and composited into offscreen Framebuffers (Offscreen Render Targets) only when the camera undergoes physical changes. If the screen is static, the GPU only performs a quick redraw of this cached texture (*blitting*).
-  - **Dynamic Texture Atlas:** Complex symbols decoded by the `Symbol Registry` will be rasterized once on the CPU and injected into a common Texture Atlas on the GPU.
-  - **Instancing:** To draw thousands of aircraft and targets, the SDK will send a single buffer of dynamic data and perform one instanced draw call (`drawElementsInstanced`) based on the texture offsets of the Atlas, reducing thousands of draw calls to just one.
+* **Decision (target design):** The framework is intended to evolve toward a layer-based rendering strategy:
+  - **Cycle Separation:** Cache static map/terrain render targets and redraw them only after camera/data changes. The current TS layer manager dispatches static layer methods each rendered frame; terrain/geographic mesh buffers may be cached by individual layers, but there is no general offscreen framebuffer cache.
+  - **Dynamic Texture Atlas:** The TS SDK exposes a WebGL2 texture-atlas registration utility for symbols. Its existence does not imply that all target rendering currently consumes the atlas.
+  - **Instancing:** A batched instanced target/billboard path is a future optimization target; the current TS dynamic targets use Canvas 2D and the native CPU/vertex pipeline draws with egui.
 * **Consequence:** High frame rate (stable 60 FPS), free CPU time on the main thread for tactical processing, and very low battery/resource consumption on static monitoring panels.
 
 ### ADR-006: Importing and Resolving Custom Symbols (SVG and PNG)
+* **Implementation status:** The symbol compiler and browser `TextureAtlasManager` registration utility exist. Treat GPU billboard/instanced target rendering and a single cross-renderer symbol draw path below as target design; current TS dynamic targets draw through Canvas 2D and native targets use the CPU/egui pipeline.
 * **Context:** In addition to standard procedural professional symbologies (ICAO/NATO), the host application needs to inject and render custom icons provided in vector (SVG) or rasterized (PNG) formats. The framework requires a workflow that unifies these external sources and maintains rendering consistency and performance in 2D and 3D visualizations.
 * **Decision:** The responsibility for importing formats was separated by asset type, optimizing performance and keeping the Rust Core/WASM lightweight:
   - **Vector Symbols (SVG):** To avoid the computational cost and heavy dependencies of XML/SVG parsing at runtime in WASM, SVG files are processed at build time using the CLI tool **`tools/symbol-compiler`**. This tool maps SVG vector elements to pure Olayer primitives in a consolidated JSON file that is fed into the Core's `DeclarativeProvider` at runtime.
   - **Rasterized Symbols (PNG/JPG):** Rasterized images do not go through the Core. PNG/JPG loading is delegated to the TypeScript SDK via the `TextureAtlasManager::registerImageSymbol` method, which uses the browser's native image loading APIs and draws pixels directly into the Texture Atlas's offscreen canvas for submission to the GPU.
-  - **Unification in 2D/3D Streams:** Once loaded into the Texture Atlas with their respective UV coordinates, imported symbols use the same instanced rendering pipeline. In the 2D flow, they are drawn as common flat sprites. In the 3D flow, they are rendered using *Billboard Shaders* that align the flat coordinates to the camera, preventing 3D perspective distortions and ensuring readability.
+  - **Future unification target:** Normalize symbol assets to UV-addressable entries so render backends can choose flat sprites or camera-facing billboards. A shared instanced GPU target pipeline is not part of the current TS/native render loops.
 * **Consequence:** Full visual customization flexibility, zero overhead of heavy decoders or file interpreters in the WASM Core, and consistent high-performance rendering of thousands of simultaneous symbols.
 
 ---
 
-## 6. Directory Structure Mapping with Components
+## 6. Current Workspace Structure Mapped to Components
 
-The proposed physical repository structure is organized according to the architecture's division of responsibilities:
+Selected current paths (not an exhaustive listing) show where the C4 component responsibilities are implemented:
 
 ```text
 olayer/
-├── core/                         # [C4 Component: Olayer Core Engine]
-│   ├── Cargo.toml
+├── Cargo.toml                          # Workspace root; olayer-core / olayer-map-core / SDK members
+├── core/                               # olayer-core mathematical/domain library
 │   └── src/
-│       ├── geodesy/              # Geodetic Formulas, WMM-2025, and Spatial Analysis
-│       ├── camera/               # CameraState management and View-Proj matrices
-│       ├── projections/          # Stereographic, LCC, and Web Mercator Implementations
-│       ├── terrain/              # DTED File Parsing and O(1) Altitude Index
-│       ├── sld/                  # XML Parser for SLD Styling
-│       ├── symbol_registry/      # Pluggable Symbology Resolver (NATO / ICAO)
-│       └── interpolator/         # Dead Reckoning Logic for Target Tracking
-│
-├── map-core/                     # [C4 Component: Shared map contracts]
-│   ├── Cargo.toml
-│   └── src/                      # CRS, tiles, bounds and OGC request models
-├── map-ogc/                      # [C4 Component: Pure OGC builders]
-│   ├── Cargo.toml
-│   └── src/                      # WMS, WMTS, WFS, WCS and capabilities
-
-sdk/
-├── ts/                       # [C4 Component: Olayer TS SDK]
-│   ├── package.json
-│   ├── src/
-│   │   ├── controller/       # Loop Management, FPS Throttler, and Events
-│   │   ├── layers/           # Web Layer Stack Composition (Tile, Vector)
-│   │   ├── map_provider/     # Browser execution and source-specific WMS/WMTS/WFS/WCS adapters
-│   │   ├── tools/            # Tactical Tools (RBL, PPL, Holding, ILS, Range Rings, Snail Trails)
-│   │   ├── renderer/         # WebGL Renderer (GPU) and Canvas (CPU)
-│   │   └── index.ts          # Public TypeScript SDK API
-│   ├── tsconfig.json
-│   └── wasm/                 # [C4 Component: WASM Bindings Layer]
-│       ├── Cargo.toml
-│       └── src/
-│           └── lib.rs        # Exports with #[wasm_bindgen] for TS SDK
-│
-└── native/                   # [C4 Component: Olayer Native Environment]
-    ├── Cargo.toml            # Unified olayer-native crate config
-    ├── cbindgen.toml
-    ├── build.rs              # FFI header generation script
-    ├── libolayer_native.h    # C-compatible FFI headers
-    ├── src/
-    │   ├── lib.rs            # Native static interface / module exports
-    │   ├── c_ffi_bridge/     # [C4 Component: C-FFI Bridge] FFI function exports
-    │   ├── native_controller/# Native facade / loop & FPS throttler
-    │   ├── native_layer_manager/ # Native layer composition and control
-     │   ├── map_provider/          # Native HTTP/filesystem OGC adapters and cache manager
-    │   ├── tools/            # [C4 Component: Native Tactical Tools]
-    │   ├── wgpu_gpu_pipeline/# WGPU grid & raster tile rendering pipeline
-    │   └── wgpu_cpu_vertex_pipeline/ # CPU-side projection & targets drawing pipeline
-    │
-    └── demo/                 # [C4 Component: Olayer Native SDK & Demo]
-        ├── Cargo.toml
-        └── src/
-            ├── main.rs       # Native demo entrypoint (wgpu + winit + egui)
-            ├── sim.rs        # Radar target simulator
-            ├── tiles.rs      # Viewport tile helpers
-            └── ui.rs         # egui HUD and Flight Profile layout
+│       ├── aeronautical/               # AIXM / GeoJSON aviation logic
+│       ├── camera/                     # Camera state and projection matrices
+│       ├── declutter/                  # Label placement solver
+│       ├── geodesy/                    # WGS84/ECEF/ENU calculations
+│       ├── projections/                # LCC, stereographic and Web Mercator
+│       ├── sld/                        # SLD parser and style models
+│       ├── symbol_registry/            # Symbol provider and resolution
+│       ├── terrain/                    # DTED/RGB/GeoTIFF/scalar-grid engine
+│       ├── volumetric/                 # Airspace and trajectory geometry
+│       └── weather/                    # Radar, wind and isoline logic
+├── map-core/                           # Separate olayer-map-core OGC contracts crate
+│   └── src/                            # CRS, bounds, tiles, requests/capabilities and wire models
+├── sdk/
+│   ├── native/                         # Native Rust SDK library and host examples
+│   │   ├── Cargo.toml
+│   │   ├── cbindgen.toml
+│   │   ├── build.rs
+│   │   ├── libolayer_native.h          # Generated C ABI declarations
+│   │   ├── src/
+│   │   │   ├── c_ffi_bridge/           # C ABI adapters
+│   │   │   ├── map_provider/           # Native source-specific I/O/cache
+│   │   │   ├── native_controller/
+│   │   │   ├── native_layer_manager/
+│   │   │   ├── tools/
+│   │   │   ├── wgpu_cpu_vertex_pipeline/
+│   │   │   └── wgpu_gpu_pipeline/
+│   │   └── demo/                       # winit/egui/wgpu example host
+│   └── ts/                             # Browser TypeScript SDK
+│       ├── package.json
+│       ├── src/
+│       │   ├── controller/
+│       │   ├── layers/
+│       │   ├── map_provider/           # TypeScript OGC runtime adapters
+│       │   ├── renderer/               # WebGL2 and Canvas2D
+│       │   └── tools/
+│       └── wasm/                       # Rust WASM crate, exports and Map Core wire-v1
+└── tools/symbol-compiler/              # SVG to declarative symbol build-time utility
 
 ```
 
@@ -454,4 +483,4 @@ sdk/
 
 ## Validation
 
-Pure math, provider and GPU tests now exist. See the [testing guide](../guides/testing.md) for commands and the [roadmap](../plans/map-core.md) for remaining camera-conformance, adaptive terrain and production visual work. Historical performance estimates are not a current validation result.
+Pure math, provider and GPU tests exist. See the [testing guide](../guides/testing.md) for current Windows qualification results and the [roadmap](../plans/map-core.md) for future extensions explicitly outside the bounded Phase 5 contract (such as global/polar coverage and generic WCS2 interpretation). Historical WSLg/debug performance observations are not current acceptance results.

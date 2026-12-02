@@ -16,7 +16,7 @@ Use the [native API reference](../../reference/native.md) for signatures, [map g
 
 ## Native Interaction and Flow Diagram
 
-The diagram below illustrates the high-level cooperation of the native components during a typical radar tactical rendering frame:
+The sequence is illustrative rather than one universal call trace. The host updates targets directly through the native controller/Core API; the map provider handles map/terrain sources separately and does not ingest radar feed messages.
 
 ```mermaid
 sequenceDiagram
@@ -28,9 +28,10 @@ sequenceDiagram
     participant GPU as wgpu GPU Pipeline (Grid/Map)
     participant CPU as wgpu CPU/Vertex Pipeline (Targets)
 
-    %% Ingestion
-    Host->>DS: Inject new radar pings (target_update)
-    DS->>Ctrl: Update data in InterpolationEngine
+    %% Host-owned input and source loading
+    Host->>Ctrl: Update target state / timestamp
+    Host->>DS: Register or request map/terrain source
+    DS-->>Host: Decoded image/feature/tile data or source result
     Host->>Tools: Query tactical tools (RBL, PPL, Holding, ILS)
     
     %% Rendering Loop

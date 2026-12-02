@@ -1,22 +1,27 @@
 # SDK TS Component: Render Pipelines & Texture Atlas (`sdk/ts/src/renderer`)
 
-The **Rendering** layer of the TypeScript SDK is responsible for projecting and drawing all mathematical and tactical data on screen (WebGL/GPU for terrain and background map; Canvas 2D/CPU for targets and labels). The **Texture Atlas** centralizes symbols into unified GPU buffers to maximize performance.
+The current TypeScript renderer uses WebGL2 for static terrain/map meshes and Canvas 2D for dynamic target/label drawing. `TextureAtlasManager` is a WebGL2 symbol-registration utility exposed by the controller. This document distinguishes that implemented path from GPU instancing/framebuffer-cache design targets.
 
 ---
 
-## 1. Responsibilities
+## 1. Current responsibilities and status
 * **GPU Render Pipeline (`WebGLRenderer`):**
-  * Compile native WebGL/WebGPU shaders.
+  * Compile WebGL2 shaders.
   * Upload data and geographic positioning of the cartographic grid.
-  * Bind $4 \times 4$ Projection-Visualization matrices and draw three-dimensional meshes (such as 3D globe ellipsoids).
+  * Bind $4 \times 4$ projection/view matrices and draw static map/terrain meshes for supported view modes.
 * **CPU Render Pipeline (`CPURenderer`):**
-  * Draw targets, data blocks (data blocks), and heading vectors in real-time (60 FPS).
-  * Project three-dimensional WGS84 coordinates to screen coordinates $(X,Y)$ using the transformation matrix of the Olayer Controller.
+  * The controller's Canvas 2D path draws dynamic targets, data blocks and heading vectors on eligible animation frames.
+  * Project WGS84 target coordinates to screen coordinates $(X,Y)$ using controller matrices.
   * Execute **Anti-cluttering (anti-overlap)** algorithms to keep labels readable.
 * **Texture Atlas Manager (`TextureAtlasManager`):**
-  * Centralize all symbols (procedural, SVG, or PNG) in a single shared GPU texture.
-  * Render symbols using dynamic billboards (flat plates oriented front-facing to the camera), ensuring readability in 3D.
-  * Execute instanced rendering (`drawElementsInstanced`) to plot thousands of aircraft in a single draw call.
+  * Can register procedural/WASM/SVG/PNG symbols into a WebGL2 texture and exposes UVs/texture to host consumers.
+  * The controller constructs and exposes the atlas, but the current dynamic target loop uses Canvas 2D; atlas registration does not imply that targets use GPU billboards or instancing.
+
+`LayerManager.renderStaticLayers` dispatches visible static layers when the controller renders a frame. Individual layers can cache their own geometry/resources and rebuild only when inputs change; there is no shared framebuffer cache that guarantees static drawing only on camera changes. The current TypeScript SDK has no WebGPU backend.
+
+### Design targets, not current guarantees
+
+Framebuffer caching, GPU billboard rendering for dynamic targets, and `drawElementsInstanced` for thousands of aircraft remain possible future optimizations. The Native SDK's separate `wgpu`/egui renderer is documented under native architecture and is not an implemented TypeScript WebGPU path.
 
 ---
 

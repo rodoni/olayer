@@ -1,6 +1,6 @@
 # Component Architecture: Terrain Engine (`core::terrain`)
 
-This document describes the architecture specification, data structure design, and spatial algorithms of the **Terrain Engine** of the Olayer Core. This component provides multi-source elevation ingestion for Digital Terrain Elevation Data (DTED), Mapbox/Terrarium RGB Slippy Tiles, and Cloud-Optimized GeoTIFFs (COG) for bounded multi-source altitude queries, MSAW safety clearance, and route vertical profile calculation.
+This document describes the **TerrainEngine** code in `olayer-core`. The engine passively ingests DTED buffers, Mapbox/Terrarium RGBA tile samples, supported GeoTIFF buffers, and validated scalar `ElevationGrid`s. It does not fetch data or manage a generic camera-driven source scheduler; acquisition and format-specific adapters live in the SDK/provider or host. The TIFF parser accepts its bounded in-memory subset (first IFD, strips/tiles and documented formats); this does not imply COG range/overview support.
 
 ## Current scalar-grid and rendering integration
 
@@ -11,13 +11,10 @@ The engine also accepts validated `ElevationGrid` values and exposes a terrain r
 ## 1. Responsibilities
 
 The **Terrain Engine** processes altimetric data passively in the Rust Core, with the following responsibilities:
-1. **Multi-Source Elevation Ingestion:**
-   - **Military DTED Parser:** Interpret binary buffers of DTED files (Levels 0, 1, and 2) without direct disk I/O requests (compatible with WASM).
-   - **Civil RGB Tile Decoder:** High-speed vectorized decoders for **Mapbox Terrain-RGB** ($0.1\text{m}$ precision) and **Mapzen/Nextzen Terrarium** ($1.0\text{m}$ precision), with spherical Mercator $(Z, X, Y)$ spatial indexing.
-    - **Pure-Rust GeoTIFF / COG Parser:** Decode Float32, Float64, and Int16 raster grids, extracting tiepoints (`ModelTiepointTag`), pixel scales (`ModelPixelScaleTag`), and NoData sentinels (`GDAL_NODATA`). Tiled Deflate/Zlib rasters and horizontal predictors are decoded before sampling.
-2. **Multi-Source In-Memory Spatial Indexing:** Store active DTED tiles, Slippy RGB tiles, and GeoTIFF elevation grids in LRU caches with automatic memory reclamation.
-3. **Multi-Source Tiered Fallback:** Transparently query elevations in priority order:
-   $$\text{DTED} \longrightarrow \text{Web Mercator RGB Tile} \longrightarrow \text{GeoTIFF Raster}$$
+1. **Passive sample/raster ingestion:** Decode DTED levels 0–2, Mapbox/Terrarium RGBA samples, supported single-band GeoTIFF data and validated scalar grids from caller-provided buffers/values. Network requests and local-file reads are outside this engine.
+2. **Separate bounded stores:** DTED, RGB tiles and scalar grids use configurable LRU stores; GeoTIFF rasters use a separate FIFO with its own fixed cap. `set_cache_capacity` resizes the DTED/RGB/scalar-grid LRU stores, not the GeoTIFF FIFO.
+3. **Elevation lookup precedence:** The current query checks scalar grids newest-first (a covered NoData sample remains authoritative), then DTED, RGB and GeoTIFF:
+   $$\text{newest covered scalar grid} \longrightarrow \text{DTED} \longrightarrow \text{Web Mercator RGB} \longrightarrow \text{GeoTIFF}$$
 4. **Bilinear Interpolation in Constant Time $O(1)$:** Estimate exact altitude at any geographic coordinate based on neighboring raster cells.
 5. **Vertical Profile Generation (2.5D View):** Calculate cumulative distance, ground elevation, and coordinate path along flight routes.
 6. **MSAW (Minimum Safe Altitude Warning):** Provide ultra-fast mathematical ground safety evaluation against aircraft altitude.
@@ -38,12 +35,12 @@ DTED files divide the globe into blocks of $1^\circ \times 1^\circ$ of geographi
 ### 2.2 Civil Mapbox RGB & Terrarium Tiles
 Web Mercator Slippy tiles $(Z, X, Y)$ containing encoded 24-bit elevation values:
 * **Mapbox Terrain-RGB:**
-  $$h = -10000.0 + (R \cdot 6553.6 + G \cdot 25.6 + B \cdot 0.1)$$
+   $$h = -10000.0 + (R \cdot 6553.6 + G \cdot 25.6 + B \cdot 0.1)$$
 * **Mapzen / Nextzen Terrarium:**
   $$h = (R \cdot 256.0 + G + B / 256.0) - 32768.0$$
 
 ### 2.3 Cloud-Optimized GeoTIFF (COG)
-Standard TIFF 6.0 Image File Directories (IFD) with Geographic Tag extensions:
+Supported in-memory TIFF/GeoTIFF first-IFD layouts (stripped or tiled; not random-access COG windows) with Geographic Tag extensions where supplied:
 * **Tag 33550 (`ModelPixelScaleTag`):** $(\Delta x, \Delta y, \Delta z)$ angular/metric scale per pixel.
 * **Tag 33922 (`ModelTiepointTag`):** Raster pixel $(I, J, K)$ to geographic $(\text{lon}_0, \text{lat}_0, z_0)$ anchor.
 * **Tag 42113 (`GDAL_NODATA`):** ASCII string representation of nodata sentinel value.
@@ -60,6 +57,7 @@ classDiagram
         -tiles: RefCell~LruCache~TileKey, DtedTile~~
         -rgb_tiles: RefCell~LruCache~SlippyTileKey, RgbElevationTile~~
         -geotiff_tiles: RefCell~Vec~GeoTiffTile~~
+        -elevation_grids: RefCell~LruCache~String, ElevationGrid~~
         +new() TerrainEngine
         +with_capacity(capacity: usize) TerrainEngine
         +set_cache_capacity(capacity: usize)
@@ -78,6 +76,8 @@ classDiagram
         +get_elevation(lat_deg: f64, lon_deg: f64) Result~f64, TerrainError~
         +get_elevation_rad(lat_rad: f64, lon_rad: f64) Result~f64, TerrainError~
         +get_elevation_status(lat_rad: f64, lon_rad: f64) Result~ElevationSample, TerrainError~
+        +load_elevation_grid(id: String, grid: ElevationGrid)
+        +unload_elevation_grid(id: &str) bool
         +get_vertical_profile(route: &[LatLon], step_meters: f64) Result~Vec~ProfilePoint~~, TerrainError~
         +calculate_clearance(...) Result~ClearanceResult, TerrainError~
         +resolve_altitude(lat_rad, lon_rad, input_height, mode, policy, mesh_height) Result~f64, TerrainError~
@@ -134,6 +134,16 @@ classDiagram
         +get_elevation_rad(lat_rad: f64, lon_rad: f64) Option~f64~
     }
 
+    class ElevationGrid {
+        +crs: ElevationGridCrs
+        +bounds: [f64; 4]
+        +width: usize
+        +height: usize
+        +samples: Box~[f64]~
+        +nodata: Option~f64~
+        +sample(lat, lon) Option~Option~f64~~
+    }
+
     class TerrainError {
         <<enumeration>>
         InvalidHeader
@@ -146,6 +156,7 @@ classDiagram
     TerrainEngine "1" *-- "*" DtedTile : stores DTED
     TerrainEngine "1" *-- "*" RgbElevationTile : stores RGB
     TerrainEngine "1" *-- "*" GeoTiffTile : stores GeoTIFF
+    TerrainEngine "1" *-- "*" ElevationGrid : LRU scalar grids
     TerrainEngine ..> TerrainError : may fail with
     TerrainEngine ..> AltitudeMode : resolves using
     TerrainEngine ..> AltitudeUnknownPolicy : handles missing samples
@@ -155,10 +166,11 @@ classDiagram
 
 ## 4. Multi-Source Bilinear Interpolation & Sampling
 
-For any geographic coordinate $(\phi, \lambda)$, `TerrainEngine` evaluates terrain in tiered hierarchy:
-1. **DTED Check:** If coordinate falls in a loaded DTED $1^\circ \times 1^\circ$ tile, bilinear interpolation is computed across the DTED arc-second grid.
-2. **RGB Slippy Tile Check:** If not in DTED, checks loaded Web Mercator RGB tiles (selecting highest zoom $Z$). Latitude is mapped to Mercator isometric coordinate $q = \ln(\tan(\pi/4 + \phi/2))$ and interpolated across pixel $(u, v)$.
-3. **GeoTIFF Raster Check:** If not in RGB tiles, checks loaded GeoTIFF bounding boxes and interpolates across $(col, row)$ indices with NoData handling.
+For any geographic coordinate $(\phi, \lambda)$, `TerrainEngine::get_elevation_status` evaluates loaded sources in this order:
+1. **Scalar `ElevationGrid`s newest first:** A covering grid is authoritative even when a contributing sample is NoData (`Some(None)`); it does not fall through and hide an unknown cell using older data.
+2. **DTED:** If no grid covers the coordinate, query loaded DTED $1^\circ \times 1^\circ$ cells with bilinear interpolation over arc-second samples.
+3. **RGB Slippy tiles:** If DTED does not cover it, query loaded Web Mercator RGB tiles (highest zoom $Z$); interpolate decoded samples in pixel coordinates $(u, v)$.
+4. **GeoTIFF raster:** Last, query registered TIFF tile bounds and interpolate by $(col,row)$ with NoData handling.
 
 For GeoTIFF tiles, the parser maps tiled blocks back into the global raster matrix. Compression and predictors are decoded before values are converted to elevation samples; compressed bytes are never interpreted directly as floating-point heights.
 

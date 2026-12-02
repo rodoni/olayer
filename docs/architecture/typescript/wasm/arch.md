@@ -2,7 +2,7 @@
 
 This document describes the detailed design, interface structure, and resource management of the **WebAssembly (WASM)** interoperability bridge of Olayer, located in [wasm](../../../../sdk/ts/wasm).
 
-This component is responsible for translating data and exposing the capabilities of the [Olayer Core](../../../../core) to the TypeScript SDK running in the browser.
+This component translates data and exposes the capabilities of the [Olayer Core](../../../../core) to the TypeScript SDK in the browser. It also links the separate Rust [Map Core crate](../../../../map-core) and exposes its versioned JSON wire-v1 operations; ordinary browser provider requests still use TypeScript runtime adapters.
 
 ---
 
@@ -33,6 +33,8 @@ graph TB
         interpolator["⏱️ Target Interpolator"]:::core
     end
 
+    map_core_wire["🗺️ olayer-map-core<br>[Rust workspace crate]<br>Transport-free OGC contracts and wire-v1 operations."]:::core
+
     %% Data Flows
     ts_sdk -->|1. Instantiates wrappers and invokes APIs| wasm_bindgen
     js_heap -->|"2. Injects buffer references (MVT/DTED)"| wasm_memory
@@ -43,8 +45,9 @@ graph TB
     wasm_bindgen -->|5. Projects coordinates/matrices| projections
     wasm_bindgen -->|6. Manages/Queries terrain| terrain
     wasm_bindgen -->|7. Updates/Interpolates targets| interpolator
+    wasm_bindgen -->|Optional versioned JSON request/capability calls| map_core_wire
 
-    linkStyle 0,1,2,3,4,5,6 stroke:#555,stroke-width:1.5px;
+    linkStyle 0,1,2,3,4,5,6,7 stroke:#555,stroke-width:1.5px;
 ```
 
 ---
@@ -52,10 +55,11 @@ graph TB
 ## 2. Responsibilities
 
 The **WASM Bridge** component has the following main assignments:
-1. **Core API Exposure:** Package internal Rust types into structures marked with `#[wasm_bindgen]` so they are available as normal JavaScript classes.
+1. **Core API Exposure:** Package mathematical engine types into structures marked with `#[wasm_bindgen]` so they are available as normal JavaScript classes.
 2. **Data Translation and Marshaling:** Convert complex dynamic structures using the fast serialization bridge `serde-wasm-bindgen` or mapping primitive type arrays (*flat-arrays*).
 3. **Optimized Terrain and Map I/O Management:** Accept browser binary arrays (`ArrayBuffer`/`Uint8Array`) at the binding boundary and pass them to Rust as slices. `wasm-bindgen` performs the required boundary transfer into linear memory; the Core then parses the slice without additional application-level copies.
 4. **WASM Heap Lifecycle Management:** Provide clear hooks for deallocating memory of native Rust structs from the main JavaScript thread.
+5. **Map Core JSON facade:** Export `map_build_request_json`, `map_parse_capabilities_json` and `map_validate_model_json` as coded-error wrappers over `olayer-map-core`. These are explicit JSON wire-v1 operations, not generated JavaScript classes for every Rust request/response struct and not the browser provider's runtime fetch path.
 
 ---
 

@@ -69,11 +69,13 @@ The controller uses `olayer_core::terrain::AltitudeMode` and `AltitudeUnknownPol
 
 ## 4. Integration with the Host Application
 
-In the native event loop (managed in [main.rs](../../../../sdk/native/demo/src/main.rs)), the host application queries `get_target_fps` at the end of each rendering iteration to determine the main thread sleep time (`sleep`) before the next redraw:
+In the native event loop (managed in [main.rs](../../../../sdk/native/demo/src/main.rs)), the host application queries `get_target_fps`, renders and presents the frame, then sleeps only for the remaining frame budget. The current demo uses a 60-FPS active budget with a Windows timer-jitter lead, and the 15-FPS idle budget:
 
 ```rust
+let frame_started = std::time::Instant::now();
+render_and_present_frame();
 let target_fps = controller.get_target_fps();
-let frame_delay = std::time::Duration::from_millis(1000 / target_fps as u64);
-std::thread::sleep(frame_delay);
-window.request_redraw();
+let frame_budget = target_frame_budget(target_fps, controller.check_active());
+std::thread::sleep(frame_budget.saturating_sub(frame_started.elapsed()));
+// Winit requests the next redraw from its `AboutToWait` event.
 ```

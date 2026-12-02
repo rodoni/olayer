@@ -4,7 +4,7 @@ Pure mathematical/domain engines in `core/`. API signatures live in the [core re
 
 ## 1. Olayer Core Component Diagram
 
-The Olayer Core operates as a passive logical container. It does not manage network or disk I/O directly (especially in the WebGL/WASM environment), receiving data through interoperability bridges (WASM and FFI) and providing processed responses.
+`olayer-core` is an in-process Rust library, not a separately deployed C4 runtime container. This component view shows its public domain modules and the external SDK/interop packages that call it. Core does not manage network or disk I/O; providers/hosts pass decoded buffers or values in. `olayer-map-core` is a separate sibling crate and is not inside this diagram's Core boundary.
 
 ```mermaid
 graph TB
@@ -15,22 +15,24 @@ graph TB
     classDef bridge fill:#FFF9C4,stroke:#FBC02D,color:#5D4037,stroke-width:2px;
     classDef core fill:#E1F5FE,stroke:#0288D1,color:#01579B,stroke-width:2px;
 
-    %% External Elements/Other Containers
-    subgraph SDK_Layers ["Client SDKs"]
-        ts_sdk["📦 Olayer TS SDK<br>[TS Container]"]:::container
-        native_sdk["📦 Olayer Native SDK<br>[Rust Container]"]:::container
+    %% Runtime hosts and SDK packages
+    subgraph SDK_Layers ["Host runtimes and linked SDK packages"]
+        ts_sdk["📦 Olayer TS SDK<br>[TypeScript package]"]:::container
+        native_sdk["📦 Olayer Native SDK<br>[Rust library package]"]:::container
+        c_host["🧩 External C/C++ Host"]:::external
     end
 
-    subgraph Olayer_Core_Container ["Container Boundary: Olayer Core"]
-        %% Interoperability
+    subgraph Interop_Packages ["Interop modules inside SDK packages"]
         wasm_bridge["🔗 Bridge WASM (wasm-bindgen)<br>[WASM Interop]"]:::bridge
         ffi_bridge["🔗 C-FFI Bridge (cbindgen)<br>[Native Interop]"]:::bridge
+    end
 
-        %% Internal Components
+    subgraph Olayer_Core_Library ["olayer-core Rust library"]
+        %% Core components
         geodesy["📐 Geodesy Engine<br>[Component]<br>WGS84 ellipsoidal calculations and ECEF conversions."]:::core
         camera["📷 Camera Engine<br>[Component]<br>CameraState management and View-Proj matrices for 2D/2.5D/3D."]:::core
         projections["🗺️ Projections Engine<br>[Component]<br>Cartographic matrices and LCC, Stereographic, and Mercator projections."]:::core
-        terrain["⛰️ Terrain Engine (DTED/RGB/COG)<br>[Component]<br>O(1) altitude spatial indexer and 2.5D profile."]:::core
+        terrain["⛰️ Terrain Engine<br>[Component]<br>DTED/RGB/GeoTIFF/scalar-grid queries and altitude modes."]:::core
         sld_parser["📄 SLD Parser<br>[Component]<br>XML parser for Styled Layer Descriptor (OGC) styling."]:::core
         symbol_registry["🎖️ Symbol Registry<br>[Component]<br>Decoder and builder of tactical symbols (NATO/ICAO)."]:::core
         interpolator["⏱️ Target Interpolator<br>[Component]<br>State prediction and Dead Reckoning of dynamic geodetic targets."]:::core
@@ -40,9 +42,14 @@ graph TB
         declutter["🏷️ Declutter Engine<br>[Component]<br>8-octant force-directed label anti-cluttering."]:::core
     end
 
-    %% Input Relationships
+    %% SDK/host relationships
     ts_sdk -->|Invokes routines via JS| wasm_bridge
-    native_sdk -->|Invokes natively / FFI| ffi_bridge
+    native_sdk -->|Direct Rust crate calls| geodesy
+    native_sdk -->|Direct Rust crate calls| camera
+    native_sdk -->|Direct Rust crate calls| terrain
+    c_host -->|Calls unsafe C ABI exports| ffi_bridge
+
+    %% Core is called directly by the Rust SDK and through interop boundaries.
 
     %% WASM Bridge Connections
     wasm_bridge -->|Invokes / Controls| camera
@@ -78,7 +85,7 @@ graph TB
     volumetric -->|Requires ECEF conversion| geodesy
     declutter -->|Requires spatial math| geodesy
 
-    linkStyle 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17 stroke:#555,stroke-width:1.5px;
+    linkStyle 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32 stroke:#555,stroke-width:1.5px;
 ```
 
 ---

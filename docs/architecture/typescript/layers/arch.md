@@ -1,14 +1,14 @@
 # SDK TS Component: Layer Manager (`sdk/ts/src/layers`)
 
-The **Layer Manager** manages the visual layer stack (Layer Stack), defining the drawing order (*z-index*), visibility, opacity, and repaint optimization through segregated rendering pipelines.
+The **Layer Manager** manages visual layer order (*z-index*), visibility and per-layer opacity, dispatching visible layers to the WebGL2 static and Canvas 2D dynamic phases. It does not itself cache a static framebuffer or suppress static-layer callbacks when the camera is unchanged.
 
 ---
 
 ## 1. Responsibilities
 * **Stack Composition:** Organize static layers (base map, terrain mesh, elevation contours, borders, airways) and dynamic layers (weather radar, air traffic, distance rings).
-* **Repaint Segregation (Optimization):**
-  * **Static Painting (WebGL):** Evaluated only under physical camera interactions (Pan, Zoom, Rotation), saving results in static GPU buffers.
-  * **Dynamic Painting (Canvas 2D):** Drawn in real-time in each frame (up to 60 FPS) on top of the static background, without cost of reprocessing the map background.
+* **Render-phase separation:**
+  * **Static phase (WebGL2):** `LayerManager.renderStaticLayers` dispatches visible static layers on each controller render frame. Individual layers such as terrain may retain mesh buffers and rebuild only when their inputs change; there is no shared static framebuffer cache.
+  * **Dynamic phase (Canvas 2D):** Visible dynamic layers are dispatched on rendered controller frames (the controller targets up to 60 FPS while active).
 * **Visualization Lifecycle:** Encapsulate and trigger the rendering triggers of child layers in an ordered manner.
 
 ---
@@ -29,8 +29,8 @@ export abstract class Layer {
   }
 
   /**
-   * Called to render static elements residing on the GPU (WebGL/WebGPU).
-   * Only triggered when the camera changes or the map is updated.
+   * Dispatched in the static WebGL2 phase on controller render frames.
+   * Implementations may cache geometry; LayerManager does not suppress calls on unchanged cameras.
    */
   public abstract renderStatic(gl: WebGL2RenderingContext, viewProjMatrix: Float32Array): void;
 

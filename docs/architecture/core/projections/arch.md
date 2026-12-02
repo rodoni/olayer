@@ -1,6 +1,6 @@
 # Component Architecture: Projections Engine (`core::projections`)
 
-This document describes the technical design, cartographic equations, and modular structure of the **Projections Engine** module of the Olayer Core. This component translates three-dimensional geodetic coordinates (LLA) into projected 2D planes and generates the visualization matrices consumed by the WebGL, WebGPU, and Vulkan graphics pipelines.
+This document describes the cartographic equations and module structure of the **Projections Engine** in `olayer-core`. It translates geodetic coordinates and generates matrices consumed by host renderers: the current browser path uses WebGL2 and the current native path uses `wgpu` (with platform-selected backends). The Core does not own a graphics API or a WebGPU TypeScript renderer.
 
 ---
 
