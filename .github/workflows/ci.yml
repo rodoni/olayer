@@ -89,6 +89,13 @@ jobs:
             -o target/map-api-consumer
           target/map-api-consumer
 
+      - name: Compile and run external C++ consumer against C ABI
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror -x c++ -I sdk/native sdk/native/tests/map_api_consumer.c \
+            -L target/debug -lolayer_native -Wl,-rpath,"$PWD/target/debug" \
+            -o target/map-api-consumer-cpp
+          target/map-api-consumer-cpp
+
   wasm:
     name: WASM Build
     runs-on: ubuntu-latest
@@ -111,12 +118,9 @@ jobs:
         working-directory: sdk/ts/wasm
         run: wasm-pack build --target web
 
-      - name: Install Chrome
-        uses: browser-actions/setup-chrome@v1
-
-      - name: Run headless WASM tests
+      - name: Run WASM tests in the configured Node runner
         working-directory: sdk/ts/wasm
-        run: wasm-pack test --headless --chrome
+        run: wasm-pack test --node
 
   typescript:
     name: TypeScript SDK Tests

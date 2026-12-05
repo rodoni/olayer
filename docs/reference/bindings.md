@@ -20,11 +20,16 @@ documentation.
 - Rust tests exercise core units, prediction status, terrain null handling, and
   C-FFI error codes.
 - `wasm-pack build --target web` regenerates the WASM declarations.
-- Native builds regenerate `sdk/native/libolayer_native.h`; CI checks that the
-  generated header is committed and current.
+- Native builds regenerate `sdk/native/libolayer_native.h` with `extern "C"`
+  declarations for C++ inclusion; CI checks that the generated header is
+  committed/current and links the same external Map Core consumer as C and C++.
+- `wasm-pack test --node` runs the current WASM unit tests; the browser-target
+  runner previously skipped them because they are configured for Node.
 - `npm run test:package` installs the generated SDK tarball in an isolated
-  consumer and checks declarations plus ESM/CommonJS WASM loading; this is a
-  smoke gate, not a substitute for publishing or a downstream application test.
+  consumer and checks strict declarations, ESM/CommonJS WASM loading, all three
+  wire-v1 operations, the stable version-error code and the bundled BSD
+  2-Clause license notice. This is a local smoke
+  gate, not a substitute for publishing or a downstream application test.
 
 The matrix is intentionally compact. Layer-specific API summaries are indexed in [the reference](README.md); exact signatures come from generated declarations/header and source.
 

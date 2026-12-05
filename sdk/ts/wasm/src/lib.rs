@@ -2320,9 +2320,12 @@ mod tests {
         // Test boundary coordinates
         let elev = engine.get_elevation(-23.0, -48.0);
         assert!(elev.is_ok());
-        // Northeast corner
-        let elev_ne = engine.get_elevation(-22.0, -47.0);
-        assert!(elev_ne.is_ok());
+        // Tiles are half-open: [-23, -22) × [-48, -47). The exact north/east
+        // corner belongs to the neighboring unloaded tile, as in Core's
+        // test_elevation_exact_boundary contract.
+        let error = engine.get_elevation(-22.0, -47.0).unwrap_err();
+        let code = js_sys::Reflect::get(&error, &JsValue::from_str("code")).unwrap();
+        assert_eq!(code.as_string().as_deref(), Some("OL-CORE-TRN-0003"));
     }
 }
 

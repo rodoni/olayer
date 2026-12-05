@@ -178,6 +178,10 @@ struct C_LabelPlacement {
   float cost;
 };
 
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
+
 /**
  * Creates a new TerrainEngine instance and returns an opaque pointer.
  */
@@ -1174,5 +1178,9 @@ int olayer_map_validate_model_json(const uint8_t *input,
                                    uintptr_t output_capacity,
                                    uintptr_t *required_length,
                                    int *error_code);
+
+#ifdef __cplusplus
+} // extern "C"
+#endif // __cplusplus
 
 #endif /* OLAYER_NATIVE_H */

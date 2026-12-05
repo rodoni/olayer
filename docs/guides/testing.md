@@ -26,11 +26,13 @@ npm run typecheck
 npm run build
 ```
 
-For wasm-bindgen browser tests, use `sdk/ts/wasm`:
+The current wasm-bindgen tests are configured for **Node**, not a browser. From `sdk/ts/wasm`:
 
 ```sh
-wasm-pack test --headless --chrome
+wasm-pack test --node
 ```
+
+`wasm-pack test --headless --chrome` skips these tests until a test suite explicitly opts into `run_in_browser`; the browser rendering checks below use the separate Puppeteer scripts.
 
 Vitest tests that use real WASM initialize it synchronously, for example:
 
@@ -61,7 +63,22 @@ npm run test:volumetric:browser
 npm run test:package
 ```
 
-The `test:*:browser` commands start a local Vite server and headless Chrome through Puppeteer. They use local assets under [the shared fixtures](../../tests/fixtures), not a live GeoServer. `test:package` packs and installs the SDK in an isolated consumer, checks generated types and exercises ESM/CommonJS WASM initialization. Browser tests need permission to open a local port and launch a browser. See the [map guides](maps/README.md) for each scenario and its limits.
+The `test:*:browser` commands start a local Vite server and headless Chrome through Puppeteer. They use local assets under [the shared fixtures](../../tests/fixtures), not a live GeoServer. `test:package` packs and installs the SDK in an isolated consumer, checks generated types, ESM/CommonJS WASM initialization and the three Map Core wire-v1 operations/coded errors. Browser tests need permission to open a local port and launch a browser. See the [map guides](maps/README.md) for each scenario and its limits.
+
+## Local wire-v1 release preflight (updated 2026-12-05)
+
+This is **local compatibility verification, not a published release**. The local run started from clean `main` at `03b8bdbf569327d5f8fc6a72cb2076fe7a0ba7ff`. After the local gates passed, the user authorized a pinned commit, annotated non-release preflight tag, and push to `main` plus the tag so candidate CI can run. This does not select a package version/channel or authorize registry publication.
+
+| Gate | Result on Windows | Scope / remaining check |
+|---|---|---|
+| `wasm-pack build --target web` | Passed; regenerated the web WASM package and declarations. | wasm-pack recommends optional description/repository/license crate metadata for a later publication decision. |
+| `wasm-pack test --node` | **26 passed** after fixing the WASM test that incorrectly expected a half-open DTED north/east tile boundary to belong to its southwest tile. | CI now runs the Node runner; the old Chrome command skipped all Node-configured tests rather than establishing a browser test pass. |
+| `cargo build -p olayer-native` and C-ABI Rust tests | Passed. The generated header has cbindgen C++ `extern "C"` guards; `c_ffi_bridge::map::tests` passed 3 tests. | Visual Studio 2022 Community/MSVC 17.14.37012.4 compiled, linked and ran the expanded external consumer as strict C11 (`/W4 /WX`) and C++17 (`/W4 /WX`) against `target/debug/olayer_native.dll`; both printed `Map Core C consumer passed`. CI has a matching Ubuntu C++ consumer step, but that job has not run remotely. |
+| `npm run test:package` | Passed: tarball-only isolated install, strict declarations, ESM and CommonJS WASM initialization, three wire-v1 operations, coded version error and bundled BSD 2-Clause notice matching the root license. Windows invocation uses npm's JS CLI directly rather than spawning `npm.cmd` as an executable. | This validates local tarball behavior, not a published registry artifact. |
+| Workspace/browser/documentation | `cargo fmt --all -- --check`, workspace and desktop-demo tests, strict Clippy for workspace and desktop demo, `npm run typecheck`, `npm run test:run` (30 files/180 tests), UTF-8 docs checker and `git diff --check` passed. | The docs checker required `python -X utf8` on this Windows host; the repository CI runner uses Linux. No registry publication is part of this preflight. |
+| Remote CI for the candidate | Baseline `origin/main` run [#30](https://github.com/rodoni/olayer/actions/runs/46780796145) passed on SHA `03b8bdbf569327d5f8fc6a72cb2076fe7a0ba7ff` on 2026-12-02. CI triggers on pushes to `main` or pull requests targeting `main` (no `workflow_dispatch`); `gh` is not installed. | The baseline run does not validate the local fixes. Candidate CI must pass on the pinned preflight commit after the authorized push. |
+
+**Decision remaining:** The changelog still lists wire-v1 under *Unreleased*, while npm/Map Core/WASM/native declare `0.1.0` and `olayer-core` declares `0.1.1`. The release owner must select the next version and channel/registries. The preflight tag and push are explicitly non-release actions; remote CI for the pinned candidate remains a required verification gate. No credential, release artifact or registry action is part of this preflight.
 
 ## Phase 5 production visual acceptance
 

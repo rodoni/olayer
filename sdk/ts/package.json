@@ -1,13 +1,15 @@
 {
   "name": "olayer-sdk",
   "version": "0.1.0",
+  "license": "BSD-2-Clause",
   "description": "TypeScript SDK for Olayer GIS ATC Framework",
   "main": "./dist/olayer.js",
   "module": "./dist/olayer.js",
   "types": "./dist/index.d.ts",
   "files": [
     "dist",
-    "wasm/pkg"
+    "wasm/pkg",
+    "LICENSE"
   ],
   "exports": {
     ".": {

@@ -20,6 +20,9 @@ All notable changes to Olayer are documented here.
 ### Build and packaging
 
 - Align CI with the documented Node 24 runtime and add explicit Rust formatting, TypeScript typecheck, declaration/bundle and isolated-package consumer gates.
+- Exercise versioned Map Core wire-v1 operations and coded errors from the isolated npm tarball in both ESM and CommonJS, including Windows npm CLI invocation.
+- Include the repository's BSD 2-Clause notice and matching package metadata in the isolated npm tarball.
+- Regenerate the C header with C++ linkage guards, extend the external C/C++ consumer to capabilities parsing and model validation, and run the configured Node WASM test suite in CI.
 
 ## [0.1.0] - 2026-09-25
 
